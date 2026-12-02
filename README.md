@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="assets/banner.svg" alt="Grey: free AI text to speech and voice cloning in ten languages" width="100%">
+  <img src="assets/banner.svg" alt="Grey: a free AI voice model: text to speech, voice cloning and voice to voice in ten languages" width="100%">
 </p>
 
-<h1 align="center">Grey: free AI text to speech and voice cloning</h1>
+<h1 align="center">Grey: a free, open AI voice model</h1>
 
 <p align="center">
   <a href="https://thisvoiceisai.com/download/"><img src="https://img.shields.io/badge/⬇_download-Grey_Studio_for_Windows-d8322e?style=for-the-badge" alt="Download Grey Studio for Windows"></a>
@@ -20,8 +20,8 @@
   <img src="https://img.shields.io/badge/output-AI--marked-8a2be2" alt="Output marked as AI">
 </p>
 
-**Grey** is a free, open AI text-to-speech (TTS) and voice cloning model: natural speech in 10 languages, a clone of your
-voice from a short recording, and voice to voice. Use it [free online at thisvoiceisai.com](https://thisvoiceisai.com), offline
+**Grey** is a free, open AI voice model: text to speech (TTS) in 10 languages, a clone of your voice from a short
+recording, voice to voice, and changing words in a real recording. Use it [free online at thisvoiceisai.com](https://thisvoiceisai.com), offline
 with the [Grey Studio Windows app](https://thisvoiceisai.com/download/), or from this repository. It's named after the
 African grey parrot 🦜: the bird that talks back in your own voice.
 It speaks **ten languages**, **clones a voice** from a short recording, does **voice to voice**, and lets you steer
@@ -271,8 +271,8 @@ Ideas, bug reports and pull requests are welcome: see [CONTRIBUTING.md](CONTRIBU
 
 ```bibtex
 @software{grey_tts,
-  title  = {Grey: multilingual text to speech with voice cloning and voice to voice},
-  author = {{Grey TTS contributors}},
+  title  = {Grey: a multilingual voice model for text to speech, voice cloning and voice to voice},
+  author = {{Grey contributors}},
   year   = {2026},
   url    = {https://github.com/Randy-H0/Grey-tts}
 }

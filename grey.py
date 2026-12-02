@@ -1,4 +1,4 @@
-"""Grey from the command line: text to speech, voice cloning from a recording, voice to voice.
+"""Grey, the voice model, from the command line: text to speech, voice cloning from a recording, voice to voice.
 Everything it writes is marked as AI-generated (a label in the WAV file + an inaudible watermark: dacts/marking.py).
 
     python grey.py download v16plus                                  # a model -> models/ (python grey.py download --list)
@@ -135,7 +135,7 @@ def cmd_download(a):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Grey text-to-speech")
+    ap = argparse.ArgumentParser(description="Grey voice model: text to speech, voice cloning, voice to voice")
     sub = ap.add_subparsers(dest="cmd", required=True)
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--model", help="a model file or name in models/ (default: the newest you have)")

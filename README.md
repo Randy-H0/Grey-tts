@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/model-v16%2B-d8322e" alt="model v16+">
+  <img src="https://img.shields.io/badge/model-v18.5-d8322e" alt="model v18.5">
   <img src="https://img.shields.io/badge/languages-10-2ea44f" alt="10 languages">
   <img src="https://img.shields.io/badge/audio-44.1_kHz-blue" alt="44.1 kHz">
   <img src="https://img.shields.io/badge/python-3.12-3776ab?logo=python&logoColor=white" alt="Python 3.12">
@@ -21,7 +21,7 @@
 </p>
 
 **Grey** is a free, open AI voice model: text to speech (TTS) in 10 languages, a clone of your voice from a short
-recording, voice to voice, and changing words in a real recording. Use it [free online at thisvoiceisai.com](https://thisvoiceisai.com), offline
+recording, voice to voice, conversations between voices, and changing words in a real recording. Use it [free online at thisvoiceisai.com](https://thisvoiceisai.com), offline
 with the [Grey Studio Windows app](https://thisvoiceisai.com/download/), or from this repository. It's named after the
 African grey parrot 🦜: the bird that talks back in your own voice.
 It speaks **ten languages**, **clones a voice** from a short recording, does **voice to voice**, and lets you steer
@@ -41,7 +41,8 @@ Everything Grey can do, in one offline Windows app:
 - 🎙️ **Speak, clone and voice-to-voice** with every control: quality, delivery, randomness, guidance.
 - 🧩 **Node editor** (tick *Use nodes*): wire text, voices, pitch, rhythm and emphasis together like building blocks.
 - 🏋️ **Train your own voice** from a few minutes of audio, on graphics cards from 6 GB.
-- ⬇️ **Every Grey model** to download in the app, from v6 to v16+.
+- 💬 **Dialogue**: write a conversation, give each talker a voice, and Grey says it as one recording.
+- ⬇️ **Every Grey model** to download in the app, from v6 to v18.5.
 - 🔒 **Runs on your PC**: your text, recordings and voices never leave it. It updates itself.
 
 Windows 10/11, an NVIDIA graphics card recommended. [Download page](https://thisvoiceisai.com/download/) (licence and
@@ -111,6 +112,9 @@ version). The other numbers come from each model's own paper on the full sets. "
 re-clones from the first take (in Grey Studio and on the website). v16+ was also checked on Ukrainian: voice match 0.59,
 word errors 14.5 % (real recordings: 0.68 and 12.6 %).
 
+Newer models were measured on our own 136-clip English set, cloning the way the website does (prompt guidance, a
+reference segment, 16 steps): voice match 0.655 for v18 and **0.683 for v18.5**, word errors 2.1 %.
+
 ## 🚀 Quick start
 
 Python 3.12 and an NVIDIA GPU are recommended (a CPU works too, just slower).
@@ -120,7 +124,7 @@ git clone https://github.com/Randy-H0/Grey-tts.git && cd Grey-tts
 pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu128
 pip install -r requirements.txt
 pip install -e third_party/kvae-audio
-python grey.py download v16plus
+python grey.py download v18-5
 python grey.py speak "Hello! This is Grey." -o hello.wav
 ```
 
@@ -137,7 +141,30 @@ python grey.py vtv input.wav --voice lib_daan -o out.wav         # voice to voic
 python grey.py edit talk.wav "We meet at twelve, not seven." -o fixed.wav   # speech editing: type the new sentence
                                                                  # (English; the first run downloads a 1.3 GB aligner)
 python grey.py speak "Shh..." --voice lib_lena --speed 0.2 -o s.wav --seed 7
+python grey.py dialogue script.txt --voice-a expresso_ex01 --voice-b expresso_ex02 -o talk.wav  # a conversation
 ```
+
+### 💬 Conversations (Grey v18.5)
+
+Write the script as one line per turn, `A:` / `B:` (and `C:` for a third talker), in English:
+
+```text
+A: Did you hear they finally fixed the coffee machine?
+B: No way. Who fixed it?
+A: Nobody knows. It just started working this morning.
+B: That's a little suspicious, honestly.
+```
+
+```bash
+python grey.py dialogue script.txt --voice-a expresso_ex01 --voice-b expresso_ex02 -o talk.wav
+python grey.py dialogue script.txt --ref-a me.wav --voice-b expresso_ex02 --pace natural --stems -o talk.wav
+```
+
+The whole conversation is made in one pass: a small turn-taking model plans when each line starts, and every
+talker hears the others while it speaks. `--pace snappy` (default) keeps the
+pauses short, `natural` leaves them as Grey learned them from real conversations. `--stems` also writes each talker
+on their own. In Python: `dacts.dialogue_gen.generate(grey, [("A", "Hi."), ("B", "Hello.")], {"A": {"speaker":
+grey.speakers["expresso_ex01"]}, "B": {"speaker": grey.speakers["expresso_ex02"]}})`.
 
 ### 🐍 In Python
 
@@ -145,7 +172,7 @@ python grey.py speak "Shh..." --voice lib_lena --speed 0.2 -o s.wav --seed 7
 from dacts.infer import Synthesizer
 from dacts.marking import write_ai_wav
 
-grey = Synthesizer.from_checkpoint("models/v16plus.pt", device="cuda")
+grey = Synthesizer.from_checkpoint("models/v18.5.pt", device="cuda")
 wav = grey("Hello there.", speaker="expresso_ex01", lang="en", steps=8, guidance=3.0)[0]   # 44.1 kHz float32
 write_ai_wav("hello.wav", wav, 44100)
 
@@ -166,7 +193,9 @@ write_ai_wav("fixed.wav", fixed, 44100)   # info["edits"]: what changed
 
 | Model | Languages | Own voices | Voice to voice |
 |---|---|---|---|
-| **v16+** ⭐ | 10 (+ 🇺🇦 Ukrainian) | ✅ | ✅ |
+| **v18.5** ⭐ | 10 | ✅ | ✅ + 💬 conversations |
+| v18 | 10 | ✅ | ✅ |
+| v16+ | 10 (+ 🇺🇦 Ukrainian) | ✅ | ✅ |
 | v15+ / v15 | 9 | ✅ | ✅ |
 | v14.5 | 7 | ✅ | ✅ |
 | v13 XL | 7 | ✅ | — |

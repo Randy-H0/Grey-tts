@@ -30,7 +30,8 @@ from .data import TRAIN_UNUSED, CodesDataset, PlannedBatchSampler, style_tag
 
 ROOT = Path(__file__).resolve().parent.parent
 CACHE = ROOT / "data" / "_cache"
-VERSION = 3  # (3, 2026-11-16: tokens 2 bytes each ('<u2'): Ukrainian letters are ids 244-276, past one byte)
+VERSION = 4  # (4, 2026-12-04: enh_row, the teacher takes' own reference rows)
+# was 3  # (3, 2026-11-16: tokens 2 bytes each ('<u2'): Ukrainian letters are ids 244-276, past one byte)
 # bump when the cache's layout / meaning changes (the code fingerprint covers the build itself)
 TRI = ("style", "volume", "speed", "mood", "dominance", "whisper", "clean", "band")  # labels: missing / None / value
 UNSUPPORTED = ("sing", "bpm", "bpb", "key", "genre", "song", "seq", "t0", "t1")       # singing (gone since v12)
@@ -150,6 +151,7 @@ def build(paths, cfg, base_speakers, context, out, workers=3, log=print):
     tri = {k: ([], []) for k in TRI}
     locs = {k: ([], [], []) for k in KINDS}
     tokens, parts, conds, langs_by_spk = [], [], [], {}
+    enh_refs = {}  # (12-04 v18enh2) teacher clip -> (enh_src dir name, enh_ref id): its own reference
     pool = Pool(workers) if workers > 1 else None
     for p in map(Path, paths):
         t0 = time.time()
@@ -215,6 +217,8 @@ def build(paths, cfg, base_speakers, context, out, workers=3, log=print):
                 pt = ctx[it["id"]]
             a["prev_s"][j] = 0 if pt is Ellipsis else 1 if pt is None else 2
             prevs.add(pt if isinstance(pt, str) else "")
+            if str(it["id"]).startswith("enh_") and it.get("enh_ref"):
+                enh_refs[len(ids.lens)] = (Path(it.get("enh_src") or "").name, it["enh_ref"])
             ids.add(it["id"])
             texts.add(it["text"])
             sname = it.get("spk_name")
@@ -333,6 +337,8 @@ def build(paths, cfg, base_speakers, context, out, workers=3, log=print):
             hit = lambda i: bool(whisper[i])  # noqa: E731
         elif key == "corrupt":
             hit = lambda i: bool(has_corrupt[i])  # noqa: E731
+        elif "&" in key:  # (11-30) every part must match, e.g. kvae_enh18&uk:0.1 -- a dataset's clips in one language
+            hit = lambda i, ps=key.split("&"): all(p in (lang_of(i), spk_of(i), rootname[col["root"][i]]) for p in ps)  # noqa: E731
         else:
             hit = lambda i, key=key: key in (lang_of(i), spk_of(i), rootname[col["root"][i]])  # noqa: E731
         if float(k) < 1:  # (11-22) a weight below 1, e.g. kvae_vpx_nl:0.25: applied after every whole-number rule
@@ -357,13 +363,40 @@ def build(paths, cfg, base_speakers, context, out, workers=3, log=print):
     # ---- CodesDataset: the filter, then its pools (over rows, oversampled copies included)
     max_frames = int(cfg.max_seconds * frame_rate(cfg))
     keep = (tok_len > 0) & (tok_len <= patches) & (col["frames"] <= max_frames)
-    rows = np.asarray([i for i in train_items if keep[i]], np.int32)
+    rows = [i for i in train_items if keep[i]]
+    # (12-04 v18enh2, Solver notes_solver/VOICE_MATCH_NOW.md) each teacher take is trained against the clip it was
+    # cloned from (prompt, reference segment, delivery reference, x-vector all that clip, as at the gate and on the
+    # site); takes whose reference is not a training row are left out
+    enh_row = None
+    if enh_refs:
+        by_name = {}
+        for c in range(N):
+            if c not in enh_refs:
+                by_name.setdefault((Path(roots[col["root"][c]]).name, id_list[c]), c)
+        ref_clip = {c: by_name.get(v) for c, v in enh_refs.items()}
+        first = {}
+        real_rows = set(r for r in rows if r not in enh_refs)
+        n0 = len(rows)
+        rows = [r for r in rows if r not in enh_refs or ref_clip.get(r) in real_rows]
+        for k, c in enumerate(rows):
+            first.setdefault(c, k)
+        enh_row = np.full(len(rows), -1, np.int32)
+        for k, c in enumerate(rows):
+            if c in enh_refs:
+                enh_row[k] = first[ref_clip[c]]
+        nt = int((enh_row >= 0).sum())
+        log(f"teacher takes: {nt:,} rows tied to their own reference ({nt / max(1, len(rows)):.2%} of rows); "
+            f"{n0 - len(rows):,} rows dropped (reference not a training row); "
+            f"{sum(1 for v in ref_clip.values() if v is None)} takes' reference not found at all")
+    rows = np.asarray(rows, np.int32)
     R = len(rows)
     rw = whisper[rows]
     spk_key = np.asarray([_spk_key(spk_of(c)) for c in range(N)], np.uint64)
     tag_key = np.asarray([_tag_key(spk_of(c), tag_tab[col["tag"][c]]) for c in range(N)], np.uint64)
-    nw = np.flatnonzero(~rw)
-    wr = np.flatnonzero(rw)  # whispered rows: x_wh (whispered prompts, cfg.cross_whisper_*)
+    # (2026-11-30) teacher takes (ids "enh_...", data/kvae_enh18: Grey's own Enhanced audio) are never anyone's reference
+    tch = np.asarray([id_list[c].startswith("enh_") for c in rows], bool)
+    nw = np.flatnonzero(~rw & ~tch)
+    wr = np.flatnonzero(rw & ~tch)  # whispered rows: x_wh (whispered prompts, cfg.cross_whisper_*)
     for name, keys, sel in (("dlv", spk_key, nw), ("xspk", spk_key, nw), ("xtag", tag_key, nw), ("xwh", spk_key, wr)):
         uk, off, v = _csr(keys[rows[sel]], sel)
         np.save(tmp / f"{name}_keys.npy", uk)
@@ -407,7 +440,8 @@ def build(paths, cfg, base_speakers, context, out, workers=3, log=print):
     for k, v in col.items():
         np.save(tmp / f"{k}.npy", v)
     for k, v in (("idh", idh), ("spk_key", spk_key), ("tag_key", tag_key), ("zs_root", zs_root), ("zs_row", zs_row),
-                 ("has_corrupt", has_corrupt), ("rows", rows), ("up", up.astype(np.int32))):
+                 ("has_corrupt", has_corrupt), ("rows", rows), ("up", up.astype(np.int32)),
+                 ("enh_row", enh_row if enh_row is not None else np.full(len(rows), -1, np.int32))):
         np.save(tmp / f"{k}.npy", v)
     # ---- what train.py prints / keeps
     fr = frame_rate(cfg)
@@ -710,6 +744,9 @@ class FastDataset(CodesDataset):
 
     def plan_cross(self, i, rnd):
         """CodesDataset.plan_cross on the arrays (same rules, same random calls in the same order)."""
+        er = int(self.st.a("enh_row")[i])  # (12-04 v18enh2) a teacher take: its own reference clip, always, whole
+        if er >= 0 and self.cross:
+            return ((er,), int(self.st.a("frames")[self.st.a("rows")[er]]) // self.st.patch)
         if not self.cross or rnd.random() >= self.cfg.cross_prob:
             return None
         st = self.st

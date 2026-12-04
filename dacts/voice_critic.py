@@ -176,6 +176,7 @@ class VoiceCritic(nn.Module):
             self.sv2 = Eres2Verifier().to(device)
         self.rs = AT.Resample(KVAE_SR, 16000).to(device)  # (AF.resample rebuilt this filter every call: ~13% of the critic's CPU)
         self.crop, self.steps, self.sway = crop, steps, sway
+        self.guidance, self.pg, self.cfg_from, self.cfg_until = 1.0, 1.0, 0.0, 1.0  # (12-01) guided rollout (cfg.critic_*)
         self.group = 1  # rows fingerprinted per call (cfg.critic_group; 1 = one at a time, the least memory)
         self.bf16 = False  # (2026-11-09, cfg.critic_bf16) decode + fingerprint under bf16 autocast instead of fp32
         assert compile_mode in ("", "default", "graphs"), compile_mode
@@ -201,9 +202,13 @@ class VoiceCritic(nn.Module):
         """the decode + fingerprint precision: fp32 (autocast off, as before) or bf16 autocast (cfg.critic_bf16)."""
         return torch.autocast(device_type="cuda", dtype=torch.bfloat16) if self.bf16 else torch.autocast(device_type="cuda", enabled=False)
 
+    def wav44(self, z):
+        """normalized latents (B, T, 64) -> the codec's own 44.1 kHz waves (B, N), differentiable."""
+        return self._decode(self.latent.denormalize(z.float()).transpose(1, 2))[:, 0]
+
     def wav16(self, z):
         """normalized latents (B, T, 64) -> 16 kHz waves (B, S), differentiable."""
-        return self.rs(self._decode(self.latent.denormalize(z.float()).transpose(1, 2))[:, 0])
+        return self.rs(self.wav44(z))
 
     def letters(self, a):
         """16 kHz waves -> the word critic's per-frame letter log-probabilities (B, F, V), fp32."""
@@ -242,6 +247,8 @@ class VoiceCritic(nn.Module):
         ts_f = (u + self.sway * (torch.cos(math.pi / 2 * u) - 1 + u)).tolist()  # (as synthesize: steps crowd the start)
         x = torch.randn_like(ci["x1"])
         b = x.shape[0]
+        if self.guidance != 1.0 or self.pg != 1.0:
+            return self._rollout_guided(decoder, ci, x, ts_f)
         if self.compile_mode and x.is_cuda and not fast:
             f = self._compiled_step(decoder)
             if self.compile_mode == "graphs":
@@ -263,6 +270,55 @@ class VoiceCritic(nn.Module):
                 x = x + (ts_f[k + 1] - ts_f[k]) * v
             else:
                 x = x + (ts_f[k + 1] - ts_f[k]) * checkpoint(step, x, use_reentrant=False)
+        return x
+
+    def _rollout_guided(self, decoder, ci, x, ts_f):
+        """(12-01) The rollout as the site clones: per step the conditional pass (gradient, checkpointed) plus, without
+        gradient, the unconditional pass (no text, no prompt, no reference; voice / style labels kept, as synthesize)
+        from t >= cfg_from, and the no-prompt pass (text kept, no prompt, no reference) for prompt guidance.
+        v = vc + (w - 1)(vc - vu) + (pg - 1)(vc - vnp): the gradient reaches the model through vc only."""
+        b = x.shape[0]
+        cond, mask, g, ctx, ref = ci["cond"], ci["mask"], ci["g"], ci["ctx"], ci["ref"]
+        zc = None if ctx is None else torch.zeros_like(ctx)
+        ref_off = None if ref is None else (ref[0], ref[1], torch.zeros_like(ref[2]))
+
+        def cat2(a, k):  # the extra passes stacked on the batch (one decoder call)
+            return None if a is None else torch.cat([a] * k)
+
+        for k in range(len(ts_f) - 1):
+            tk = torch.full((b,), ts_f[k], device=x.device)
+
+            def step(x_, tk_=tk):
+                with torch.autocast("cuda", dtype=torch.bfloat16, enabled=x_.is_cuda):
+                    return decoder.forward(x_, tk_, cond, mask, g, ctx=ctx, ref=ref).float()
+            if self.compile_mode and x.is_cuda:  # (the old rollout's compiled, checkpointed step for the gradient pass)
+                vc = self._compiled_step(decoder)(x, tk, cond, mask, g, ctx, ref)
+            else:
+                vc = checkpoint(step, x, use_reentrant=False)
+            P = []
+            if self.guidance != 1.0 and self.cfg_from <= ts_f[k] < self.cfg_until:  # (the site: 0.1 <= t < 0.7, cfg_until default)
+                P.append(("u", torch.zeros_like(cond)))
+            if self.pg != 1.0 and ctx is not None:
+                P.append(("np", cond))
+            if P:
+                m = len(P)
+                with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=x.is_cuda):
+                    out = decoder.forward(cat2(x.detach(), m), torch.cat([tk] * m), torch.cat([c for _, c in P]),
+                                          cat2(mask, m), cat2(g, m), ctx=cat2(zc, m),
+                                          ref=None if ref_off is None else tuple(cat2(r, m) for r in ref_off)).float()
+                V = {name: out[i * b:(i + 1) * b] for i, (name, _) in enumerate(P)}
+                # (Solver 12-01) straight-through: the guidance delta is a constant in the backward. Same forward values;
+                # backward = the old rollout's chain (I + dt Jc) along the guided path. Through vc it would be
+                # I + 4 dt Jc: sign-flipped and up to 3x too large over the last steps.
+                gd = 0.0
+                if "u" in V:
+                    gd = gd + (self.guidance - 1.0) * (vc - V["u"])
+                if "np" in V:
+                    gd = gd + (self.pg - 1.0) * (vc - V["np"])
+                v = vc + gd.detach()
+            else:
+                v = vc
+            x = x + (ts_f[k + 1] - ts_f[k]) * v
         return x
 
     def forward(self, decoder, ci, patch: int = 1, fast: bool = False, weight: float | None = None):
@@ -374,12 +430,14 @@ class VoiceCritic(nn.Module):
                     if self.sv2 is not None:
                         e2 = self.sv2(a_)
                         er2.update({i: e2[q] for q, i in enumerate(ch)})
-        cos, cos2, words, cst = [], [], [], []
+        cos, cos2, words, cst, tops = [], [], [], [], []
         use_c = self.contrast_w > 0 and len(self.bank) >= 32
         for ch in chunks(rows):
             pc = padded(ch)
+            top = getattr(self, "top", None)
             with self._prec():
-                ah = self.wav16(torch.stack([self._crop(take, x1, i, draws[i][0], L) for i in pc]))
+                a44 = self.wav44(torch.stack([self._crop(take, x1, i, draws[i][0], L) for i in pc]))
+                ah = self.rs(a44)
                 eh = self.embed(None, ah)
             c_g = (eh * torch.stack([er[i] for i in pc])).sum(-1)  # (G,)
             c_v = c_g
@@ -411,11 +469,31 @@ class VoiceCritic(nn.Module):
                     # (11-24 Solver) scaled with the call's weight like the voice terms (_wscale = weight / cfg.critic_weight:
                     # 1.0 exactly as v17 ran; the pooled critic's own weight moved only the voice part, and nc ran away)
                     obj = obj + self.asr_weight * getattr(self, "_wscale", 1.0) * (kl * ok).sum() / len(rows)
+            if top is not None and self._edit_gen is None:  # (2026-11-30) top-band judge: the take's 44.1 kHz crop vs
+                # the real recording's SAME frames (training durations line the take up with x1, as the word critic uses)
+                with self._prec(), torch.no_grad():
+                    r44 = self.wav44(torch.stack([x1[i, draws[i][0]:draws[i][0] + L] for i in pc]))[:len(ch)]  # (padded: the compiled decode keeps one shape)
+                # (11-30: the judge on whole 3 s crops needed > 2.4 GB on its own and froze v18: one random 1 s slice, the
+                # same samples of take and real)
+                n1 = min(44100, r44.shape[-1])
+                o1 = int(torch.randint(0, r44.shape[-1] - n1 + 1, (1,)))
+                g_top = top.step(a44[:len(ch), o1:o1 + n1], r44[:, o1:o1 + n1])
+                if g_top is not None:
+                    tops.append(g_top.detach())
+                    if seed is not None:  # weight follows the call's (like the word critic), share of this call's rows
+                        t_obj = self.top_w * getattr(self, "_wscale", 1.0) * g_top * len(ch) / len(rows)
+                        if top.calls % 20 == 0 and obj is not None:  # (guard, as the word critic's wgrad_ratio): the top
+                            # term's push on this chunk's audio vs the voice terms', logged as top_ratio
+                            g1 = torch.autograd.grad(t_obj, a44, retain_graph=True)[0].norm()
+                            g0 = torch.autograd.grad(obj, a44, retain_graph=True)[0].norm()
+                            top.last["top_ratio"] = float(g1 / g0.clamp(min=1e-12))
+                        obj = obj + t_obj
             if obj is not None:
                 obj.backward()
                 c_g = c_g.detach()
             cos.append(c_g[:len(ch)])
         self.last_word = torch.cat(words).mean() if words else None
+        self.last_top = torch.stack(tops).mean() if tops else None
         self.last_cos2 = torch.cat(cos2).mean() if cos2 else None
         self.last_contrast = torch.nanmean(torch.cat(cst), 0) if cst else None  # (loss, weight on wrong prompts, margin)
         if self.contrast_w > 0:

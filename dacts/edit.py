@@ -53,12 +53,21 @@ class Aligner:
     is not ~ -10)."""
 
     def __init__(self, name: str = ALIGNER, device: str = "cpu"):
-        from transformers import AutoModelForCTC, AutoProcessor
-        self.proc = AutoProcessor.from_pretrained(name)
-        self.model = AutoModelForCTC.from_pretrained(name).eval().to(device)
+        if str(name).endswith(".pt"):  # the packed add-on (tools/make_edit_addon.py): no Hugging Face needed
+            import transformers
+            pk = torch.load(name, map_location="cpu", weights_only=False)
+            arch = getattr(transformers, pk["arch"])
+            cfg = getattr(transformers, pk["arch"].replace("ForCTC", "Config"))(**pk["config"])
+            self.model = arch(cfg)
+            self.model.load_state_dict({k: v.float() if v.is_floating_point() else v for k, v in pk["state"].items()})
+            self.model = self.model.eval().to(device)
+            self.vocab, self.blank = dict(pk["vocab"]), int(pk["pad"])
+        else:
+            from transformers import AutoModelForCTC, AutoProcessor
+            proc = AutoProcessor.from_pretrained(name)
+            self.model = AutoModelForCTC.from_pretrained(name).eval().to(device)
+            self.vocab, self.blank = proc.tokenizer.get_vocab(), proc.tokenizer.pad_token_id
         self.device = device
-        self.vocab = self.proc.tokenizer.get_vocab()
-        self.blank = self.proc.tokenizer.pad_token_id
 
     @torch.no_grad()
     def align(self, wav, sr: int, words: list[str]):
@@ -93,7 +102,12 @@ class Aligner:
         return out, seps, scores
 
 
-def aligner(device: str = "cpu", name: str = ALIGNER) -> Aligner:
+ADDON = Path(__file__).resolve().parents[1] / "models" / "edit" / "aligner-en.pt"  # (Grey Studio's download; grey.py download edit)
+
+
+def aligner(device: str = "cpu", name: str = None) -> Aligner:
+    """the add-on file when it is there (Grey Studio has Hugging Face offline), else Hugging Face's copy"""
+    name = name or (str(ADDON) if ADDON.exists() else ALIGNER)
     if name not in _al:
         _al[name] = Aligner(name, device)
     return _al[name]
@@ -149,7 +163,7 @@ def diff_words(old: list[str], new: list[str]):
 # ---------------------------------------------------------------------------------------------------- one edit
 
 
-def _edit_once(synth, w, ws, i, j, new_words, lang="en", ctx_words=2, spare=1, seed=0, al=None, log=print, soft=0.25):
+def _edit_once(synth, w, ws, i, j, new_words, lang="en", ctx_words=2, spare=1, seed=0, al=None, log=print, soft=0.25, gen_kw=None):
     """Replace ws[i..j] (word times of the recording w, 44.1 kHz) by new_words. Returns the edited recording."""
     from . import text as T
     if not new_words:
@@ -228,6 +242,8 @@ def _edit_once(synth, w, ws, i, j, new_words, lang="en", ctx_words=2, spare=1, s
         segs.append((tb[wi], tb[wi + 1], max(3, round(span(ow) * 50))))
     inf = {"latents": suf, "n_new": n_new, "ctx": True, "mid_frames": 0, "pin_prompt": True, "lead_frames": 0,
            "seg_frames": segs}
+    # (text guidance 4.5, not the usual 3: you 11-24 "in the first change I sound more mumbly" -- "a few" read -3.3 by the
+    # aligner at 3, -0.0 at 4.5; a short regenerated stretch needs the words held harder)
     if soft > 0:  # (11-24, you: "mine speeds up a lot") the unchanged phrase words held to the recording's own latents,
         # frame for frame (their segments are their real spans), while t < soft: they keep this speaker's timing and
         # rhythm; the new word's frames are free from the start; after `soft` everything is free to blend
@@ -246,7 +262,7 @@ def _edit_once(synth, w, ws, i, j, new_words, lang="en", ctx_words=2, spare=1, s
         if fo:
             inf["soft"] = {"frames": fo, "lat": lat[fs], "until": soft}
     torch.manual_seed(seed)
-    y = np.asarray(synth(line, speaker=voice, lang=lang, prompt=prompt, prompt_guidance=2.0, infill=inf, mastering=False)[0],
+    y = np.asarray(synth(line, speaker=voice, lang=lang, prompt=prompt, infill=inf, mastering=False, **{"prompt_guidance": 2.0, "guidance": 4.5, **(gen_kw or {})})[0],
                    np.float32)
     mid = int(inf.get("mid_frames_used", 0)) * SPF
     post = w[b:]
@@ -335,7 +351,10 @@ def _splice(w, y, ws, i, j, oi, oj, phrase, after, a, spare, al, log):
         h = int(0.03 * SR)
         lv = lambda s_, q: 10 * np.log10(np.mean(s_[max(0, q - h):q + h] ** 2) + 1e-10)  # noqa: E731
         return 120 if max(lv(sa, ia), lv(sb, ib)) < pk - 30 else 25
-    fades = [xf(w, a_out, y2, st), xf(y2, c, w, bb)]
+    # (11-29, you: "the end ... sounds completely fine, but the start immediately clicks into AI and theres a HARSH
+    # change" -> A/B "150ms sounds better"): the way INTO Grey's take fades over >= 150 ms (onsets are heard far more
+    # than offsets); the way back out keeps 25 / 120 ms
+    fades = [max(150, xf(w, a_out, y2, st)), xf(y2, c, w, bb)]
     out = _centred([(w, 0, a_out), (y2, st, c), (w, bb, len(w))], fades)
     log(f"edit: '{' '.join(t[0] for t in ws[oi:oj + 1])}' -> phrase '{' '.join(phrase)}', joins at {a_out / SR:.2f} s / {bb / SR:.2f} s")
     return out
@@ -378,7 +397,7 @@ def load_audio(audio, sr: int = None) -> np.ndarray:
 
 
 def edit_speech(synth, audio, new_text: str, sr: int = None, old_text: str = None, lang: str = "en", seed: int = 0,
-                ctx_words: int = 2, spare: int = 1, device: str = None, log=print, soft: float = 0.25):
+                ctx_words: int = 2, spare: int = 1, device: str = None, log=print, soft: float = 0.25, **gen_kw):
     """Change a recording's words to `new_text`. audio: path or array at `sr` (default 44.1 kHz). old_text: what the
     recording says (None: Whisper transcribes it). Returns (edited audio at 44.1 kHz, info dict)."""
     if lang not in (None, "en"):
@@ -403,7 +422,7 @@ def edit_speech(synth, audio, new_text: str, sr: int = None, old_text: str = Non
             i2s = i1s - 1
             i1s -= 1
             nw = [cur_words[i1s]] + list(nw)
-        w = _edit_once(synth, w, ws, i1s, i2s, nw, lang, ctx_words, spare, seed, al, log, soft)
+        w = _edit_once(synth, w, ws, i1s, i2s, nw, lang, ctx_words, spare, seed, al, log, soft, gen_kw)
         done.append({"old": " ".join(cur_words[i1s:i2s + 1]), "new": " ".join(nw)})
         cur_words = cur_words[:i1s] + list(nw) + cur_words[i2s + 1:]
         shift += len(nw) - (i2s - i1s + 1)

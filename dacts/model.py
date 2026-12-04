@@ -86,6 +86,13 @@ PROMPT_PIN = False
 # (3/64 lines with an error each). On for the website (playground passes apg=...), off here so A/B renders stay
 # comparable. (Prompt pinning in the same test: SIM -0.009, more WER: not used.)
 APG = None
+# (11-29, you: "look online ... artifacts in the high end ... this is for the tts" -> "lets test") two more ways to
+# combine the guided passes, OFF unless set (tests: evals/guidance_hf_test.py):
+#   {"zero_star": True}   CFG-Zero* (arXiv 2503.18886): the unconditional velocity scaled by s* = <vc, vu> / |vu|^2 per
+#                         row before guiding (v = s* vu + w (vc - s* vu)) -- guidance stops overshooting where the model
+#                         is unsure; its "zero-init" half is the guidance interval below (cfg_from)
+#   {"rescale": 0.7}      guidance rescale: the guided velocity's per-row spread pulled back toward the conditional one's
+CFG_MODE = None
 # a thread can ask for the plain (uncompiled) modules: the website's takes while its start-up warm-up is still compiling
 # (they would otherwise wait for each compile). Per thread: the warm-up thread itself keeps compiling. (2026-10-24)
 EAGER = threading.local()
@@ -1374,8 +1381,10 @@ class DacTTS(nn.Module):
             p = self.cfg.patch
             ok = (keep > 0) if nocond is None else (keep > 0) & ~nocond
             alt = getattr(self, "_critic_alt", None)  # (11-14 Solver, cfg.critic_skip_alt) damaged-target rows: not judged
-            if alt is not None and getattr(self.cfg, "critic_skip_alt", False):
+            if alt is not None:  # (12-04 v18enh2) teacher takes (3) are never judged: the critic pulls toward real audio only
                 alt = alt.to(ok.device)
+                ok = ok & (alt != 3)
+            if alt is not None and getattr(self.cfg, "critic_skip_alt", False):
                 ok = ok & ~((alt == 1) | ((alt == 2) & bool(getattr(self.cfg, "critic_skip_up", False))))
             if zs_rows is not None and bool((ok & zs_rows).any()):  # critic_zs (owner 2026-10-31: "make sure the model learns
                 ok = ok & zs_rows  # to increase voice similarity and zero shot performance with that critic")
@@ -1564,7 +1573,8 @@ class DacTTS(nn.Module):
         if prompt is not None:  # prompt tokens get the durations of the prompt audio (monotonic alignment)
             pl, n = prompt["latents"].float(), int(prompt["n_tok"])
             tp = pl.shape[1]
-            mu_a = mu_x[:, :n].float().index_select(-1, self.align_idx)
+            # (12-01) several takes of ONE line with one prompt (rows identical up to here): align on row 0, every row shares it
+            mu_a = mu_x[:1, :n].float().index_select(-1, self.align_idx)
             y_a = pl.index_select(-1, self.align_idx)
             logp = 2 * mu_a @ y_a.transpose(1, 2) - (y_a ** 2).sum(-1)[:, None, :] - (mu_a ** 2).sum(-1)[:, :, None]
             m = torch.ones(1, n, tp, dtype=torch.bool, device=pl.device)
@@ -1593,11 +1603,12 @@ class DacTTS(nn.Module):
                 pause = prompt.get("pause")
                 pause = torch.zeros_like(pred, dtype=torch.bool) if pause is None else pause[:, : tokens.shape[1]].bool()
                 scale = torch.ones_like(durations, dtype=torch.float)
-                for sel in (~pause, pause):
-                    p_sum, a_sum = (pred * sel[:, :n]).sum(), (actual.float() * sel[:, :n]).sum()
-                    if p_sum >= 10:  # enough evidence (>= 0.2 s predicted)
-                        f = float((a_sum / p_sum).clamp(0.5, 2.5)) ** timing
-                        scale = torch.where(sel, torch.full_like(scale, f), scale)
+                for sel in (~pause, pause):  # (12-01: per row -- several takes of one line in a batch)
+                    sb = sel[:, :n].expand(pred.shape[0], -1)
+                    p_sum, a_sum = (pred * sb).sum(1), (actual.float() * sb).sum(1)
+                    f = torch.where(p_sum >= 10, (a_sum / p_sum.clamp(min=1e-6)).clamp(0.5, 2.5) ** timing,
+                                    torch.ones_like(p_sum))  # (>= 10 frames: enough evidence, >= 0.2 s predicted)
+                    scale = torch.where(sel, f[:, None].to(scale.dtype), scale)
                 # scale the unrounded durations and round their running total: most tokens last 1-2 frames,
                 # so rounding each one alone would swallow a 1.3x slow-down (or double a 1.6x one)
                 d = (durations.float() if dur_cont is None else dur_cont) * scale * x_mask
@@ -1750,9 +1761,9 @@ class DacTTS(nn.Module):
             inf = (s0, suf)
             infill["mid_frames_used"] = s0 - tp
         if durations_only:
-            if record is not None:  # (tools/rhythm_data.py: the aligned timing + what the rhythm model reads)
-                record.update(durations=durations.detach(), h=h.detach().float(), g=None if g is None else g.detach().float(),
-                              x_len=x_len, tokens=tokens.detach(), lm=lm)
+            if record is not None:  # (tools/rhythm_data.py: the aligned timing + what the rhythm model reads; mu_x: dacts/live.py
+                record.update(durations=durations.detach(), h=h.detach().float(), g=None if g is None else g.detach().float(),  # builds
+                              x_len=x_len, tokens=tokens.detach(), lm=lm, mu_x=mu_x.detach().float())  # the aligned cond from it)
             return durations
         if record is not None:
             record.update(durations=durations.detach(), mu_x=mu_x.detach().float(), h=h.detach().float(), x_len=x_len)
@@ -1895,6 +1906,18 @@ class DacTTS(nn.Module):
             """Classifier-free guidance: plain (vu + w (vc - vu)), or APG when APG is set (see APG at the top)."""
             A = APG if apg is None else (apg or None)  # per call (e.g. the website), else the module default
             if A is None:
+                if CFG_MODE:
+                    m_ = y_mask[..., None].to(vc.dtype)
+                    if CFG_MODE.get("zero_star"):
+                        s_ = (vc * vu * m_).sum((1, 2), keepdim=True) / (vu * vu * m_).sum((1, 2), keepdim=True).clamp(min=1e-8)
+                        vu = vu * s_
+                    v_ = vu + guidance * (vc - vu)
+                    phi = CFG_MODE.get("rescale", 0.0)
+                    if phi:
+                        n_ = m_.sum((1, 2), keepdim=True).clamp(min=1)
+                        sd = lambda q: (((q - (q * m_).sum((1, 2), keepdim=True) / n_) ** 2 * m_).sum((1, 2), keepdim=True) / n_).sqrt()  # noqa: E731
+                        v_ = phi * v_ * (sd(vc) / sd(v_).clamp(min=1e-8)) + (1 - phi) * v_
+                    return v_
                 return vu + guidance * (vc - vu)
             one_t = (1 - tval).clamp(min=1e-3)
             mu_c = x_ + one_t * vc                    # clean-audio estimates (conditional / unconditional)
@@ -2067,6 +2090,360 @@ class DacTTS(nn.Module):
         if tp:  # only the continuation
             x, y_len = x[:, tp:], y_len - tp
         return unpatchify(x, self.cfg.patch), y_len * self.cfg.patch
+
+    @torch.no_grad()
+    def synthesize_rows(self, tokens, x_len, prompts=None, spk=None, style=None, volume=None, speed=None, lang=None,
+                        lm=None, labels=None, length_scale=1.0, steps=8, guidance=3.0, temperature=0.85,
+                        dur_temperature=0.8, sway=-1.0, solver="midpoint", cfg_until=0.7, cfg_from=0.0,
+                        label_guidance=1.0, spk_guidance=1.0, whisper_guidance=1.0, band_guidance=1.0,
+                        lang_guidance=1.0, prompt_guidance=1.0, prompt_guidance_until=1.0, prompt_guidance_from=0.0,
+                        anti_voice=0.0, apg=None, schedule=None, dlv=None, ref_seg=None, contour_net=None,
+                        prompt_labels=None, target_len=None, post_length=None, short_fix=True, np_drop_pe=False,
+                        guid_w=None):
+        """(12-01, multi-request batching) synthesize() for a batch whose rows are DIFFERENT requests: each row its own
+        text, voice and (optional) prompt clip of its own length. A separate code path on purpose -- synthesize() is
+        untouched (the training critic, the teacher jobs and batch-1 site takes stay byte-for-byte the same).
+
+        Per row (lists of length B, None = that row has none): prompts [{"latents": (Tp, D) KVAE frames, "n_tok": the
+        prompt's tokens at the start of the row, "pause": (n tokens,) bool, "timing": 0..1}], dlv / ref_seg [(T, D)
+        latents], target_len [frames of the new line], post_length [x the new line's length after prompt pacing -- the
+        site's Length on a clone, which it otherwise measured with a durations-only pass first]. spk_guidance: a float
+        or (B,) weights. prompt_labels {name: (B,) floats, NaN = unknown}. Covers what the website's speech requests
+        use; no notes / emphasis marks / word timing / speech editing / code picker here (those stay single-request).
+        Returns (latents (B, T, latent_dim) with each row's new line from frame 0, frame lengths (B,))."""
+        dev = tokens.device
+        B = tokens.shape[0]
+        prompts = [None] * B if prompts is None else list(prompts)
+        assert len(prompts) == B, "one prompt entry per row"
+        if getattr(self.global_cond, "guid", None) is not None:
+            w_ = float(guidance if guid_w is None else guid_w)
+            labels = {**(labels or {}), "guid": torch.full((B,), w_, device=dev)}
+            guidance = 1.0 if guid_w is None else guidance
+        p = self.cfg.patch
+        D = self.cfg.token_dim
+
+        def steps_of(z):  # one row (T, d) or (1, T, d) -> (T', d') decoder steps
+            if z is None:
+                return None
+            z = z if z.dim() == 3 else z[None]
+            if p > 1 and z.shape[-1] == D // p:
+                z = patchify(z[:, : z.shape[1] // p * p], p)
+            return z[0].float().to(dev)
+
+        def padded(rows):  # [(T_b, d) or None] -> (B, T, d), (B, T) mask; (None, None) if no row has one
+            rows = [steps_of(r) for r in rows] if rows is not None else [None] * B
+            if all(r is None for r in rows):
+                return None, None
+            d_ = next(r for r in rows if r is not None).shape[-1]
+            t_ = max(1, max(r.shape[0] for r in rows if r is not None))
+            out = torch.zeros(B, t_, d_, device=dev)
+            m = torch.zeros(B, t_, dtype=torch.bool, device=dev)
+            for b_, r in enumerate(rows):
+                if r is not None and r.shape[0]:
+                    out[b_, : r.shape[0]], m[b_, : r.shape[0]] = r, True
+            return out, m
+
+        pls = [None if q is None else steps_of(q["latents"]) for q in prompts]
+        tps = [0 if z is None else int(z.shape[0]) for z in pls]
+        n0s = [0 if q is None else int(q["n_tok"]) for q in prompts]
+        has_p = torch.tensor([z is not None for z in pls], device=dev)
+        x_mask = seq_mask(x_len, tokens.shape[1])
+        pe = None
+        if self.prompt_lab is not None and bool(has_p.any()):
+            pl_ = {k: torch.as_tensor(v, dtype=torch.float32, device=dev).reshape(-1).expand(B)
+                   for k, v in (prompt_labels or {}).items() if v is not None}
+            pe = self.prompt_lab(pl_, has_p)
+
+        def gc(*a, **k):
+            g_ = self.global_cond(*a, **k)
+            return g_ if pe is None else (pe if g_ is None else g_ + pe.to(g_.dtype))
+        g = gc(spk, style, volume, speed, lang, **(labels or {}))
+        g_dlv = None
+        dl, dm = padded(dlv)
+        if dl is not None and self.dlv_enc is not None:
+            hasd = dm.any(1)
+            dm = dm.clone()
+            dm[:, 0] |= ~hasd  # (a row without a delivery clip attends to one zero frame; its vector is zeroed below)
+            e = self.dlv_enc(dl, dm)
+            e = e * hasd[:, None].to(e.dtype)
+            g_dlv = e
+            g = e if g is None else g + e.to(g.dtype)
+        encoder = self.text_encoder(tokens.is_cuda)
+        mu_x, h = encoder(tokens, x_mask, g, lm, emph=None, tlab=None)
+        rhythm = getattr(self, "rhythm", None)
+        pctx = None
+        dur_sample = ((lambda h_, m_: rhythm.sample(h_, m_, steps=10, temperature=dur_temperature, g=g, tokens=tokens, lm=lm,
+                                                    emph=None, pctx=pctx, tlab=None)) if rhythm is not None
+                      else (lambda h_, m_: self.encoder.dur.sample(h_, m_, steps=10, temperature=dur_temperature)))
+
+        def tame(dc):  # synthesize()'s short-line cap, with each row's own prompt token count
+            if not short_fix:
+                return dc
+            dc = dc.clone()
+            for b_ in range(B):
+                n0 = n0s[b_]
+                n_new = int(x_mask[b_].sum()) - n0
+                if n_new <= 0 or n_new > 30:
+                    continue
+                seg = dc[b_, n0:n0 + n_new].clamp(max=25.0 * length_scale)
+                cap = 7.0 * n_new * length_scale
+                if float(seg.sum()) > cap:
+                    seg = seg * (cap / float(seg.sum()))
+                dc[b_, n0:n0 + n_new] = seg
+            return dc
+        logw = dur_sample(h, x_mask)
+        dur_cont = tame(torch.expm1(logw.float()).clamp(min=0) * length_scale * x_mask)
+        durations = torch.round(dur_cont)
+        plain_enc = None
+        if any(tps):  # each prompted row: its prompt's tokens aligned to its own prompt audio
+            pa_rows = {}
+            for b_ in range(B):
+                if pls[b_] is None:
+                    continue
+                n, tp = n0s[b_], tps[b_]
+                mu_a = mu_x[b_:b_ + 1, :n].float().index_select(-1, self.align_idx)
+                y_a = pls[b_][None].index_select(-1, self.align_idx)
+                logp = 2 * mu_a @ y_a.transpose(1, 2) - (y_a ** 2).sum(-1)[:, None, :] - (mu_a ** 2).sum(-1)[:, :, None]
+                pa_rows[b_] = maximum_path(logp, torch.ones(1, n, tp, dtype=torch.bool, device=dev))
+            if self.encoder.pctx is not None and contour_net is not None:
+                pctx = torch.zeros(*tokens.shape, PCTX_DIM, device=dev)
+                for b_, pa in pa_rows.items():
+                    with torch.autocast(device_type=dev.type, enabled=False):
+                        c = patch_contour(contour_net, pls[b_][None].float(), p)
+                        f = token_prosody(pa, c, torch.ones(1, tps[b_], dtype=torch.bool, device=dev))
+                    pctx[b_, : n0s[b_]] = f[0]
+                plain_enc = (mu_x, h)
+                mu_x, h = encoder(tokens, x_mask, g, lm, emph=None, pctx=pctx, tlab=None)
+                logw = dur_sample(h, x_mask)
+                dur_cont = tame(torch.expm1(logw.float()).clamp(min=0) * length_scale * x_mask)
+                durations = torch.round(dur_cont)
+            durations = durations.clone()
+            for b_, pa in pa_rows.items():
+                n = n0s[b_]
+                actual = pa.sum(-1)  # (1, n)
+                timing = float(prompts[b_].get("timing", 0.0))
+                if timing > 0:  # synthesize()'s prompt pacing, on this row alone
+                    pred = durations[b_:b_ + 1, :n].float()
+                    pz = prompts[b_].get("pause")
+                    pause = torch.zeros(1, tokens.shape[1], dtype=torch.bool, device=dev)
+                    if pz is not None:
+                        pz = torch.as_tensor(pz, device=dev).bool().reshape(-1)[: tokens.shape[1]]
+                        pause[0, : pz.shape[0]] = pz
+                    scale = torch.ones(1, tokens.shape[1], device=dev)
+                    for sel in (~pause, pause):
+                        sb = sel[:, :n]
+                        p_sum, a_sum = (pred * sb).sum(1), (actual.float() * sb).sum(1)
+                        f = torch.where(p_sum >= 10, (a_sum / p_sum.clamp(min=1e-6)).clamp(0.5, 2.5) ** timing,
+                                        torch.ones_like(p_sum))
+                        scale = torch.where(sel, f[:, None].to(scale.dtype), scale)
+                    d = dur_cont[b_:b_ + 1] * scale * x_mask[b_:b_ + 1]
+                    ends = torch.round(d.cumsum(1))
+                    durations[b_:b_ + 1] = torch.diff(ends, dim=1, prepend=torch.zeros_like(ends[:, :1])) * x_mask[b_:b_ + 1]
+                durations[b_, :n] = actual[0]
+        # a length for the new line, per row: target_len (frames), or post_length x what it came out as
+        tl = list(target_len) if target_len is not None else [None] * B
+        pl_x = list(post_length) if post_length is not None else [None] * B
+        if any(v is not None for v in tl + pl_x):
+            from .codec import frame_rate
+            fps = frame_rate(self.cfg) / max(1, int(p))
+            durations = durations.clone()
+            for b_ in range(B):
+                n0 = n0s[b_]
+                d = durations[b_:b_ + 1, n0:].float().clamp(min=0) * x_mask[b_:b_ + 1, n0:]
+                if tl[b_] is not None:
+                    tgt = float(tl[b_])
+                elif pl_x[b_] is not None:  # (the site's clone Length: the new line's frames x Length, at most 60 s)
+                    tgt = float(round(min(60.0 * fps, float(d.sum()) * float(pl_x[b_]))))
+                else:
+                    continue
+                tgt = max(1.0, tgt)
+                d = torch.where(d.sum(1, keepdim=True) > 0, d, x_mask[b_:b_ + 1, n0:].float())
+                ends = torch.round((d * (tgt / d.sum(1, keepdim=True))).cumsum(1))
+                durations[b_:b_ + 1, n0:] = torch.diff(ends, dim=1, prepend=torch.zeros_like(ends[:, :1])) * x_mask[b_:b_ + 1, n0:]
+        y_len = durations.sum(1).long().clamp(min=1)
+        ends = durations.cumsum(1)
+        frames = torch.arange(int(y_len.max()), device=dev)[None, None]
+        attn = ((frames >= (ends - durations)[..., None]) & (frames < ends[..., None])).transpose(1, 2).float()
+        if getattr(self.cfg, "implicit_align", False):
+            attn = uniform_attn(x_mask.sum(1), y_len, x_mask.shape[1], int(y_len.max())).transpose(1, 2)
+        cond = torch.cat([attn @ mu_x.float(), attn @ h.float()], dim=-1)
+        cond_np = cond if plain_enc is None or not np_drop_pe else torch.cat(
+            [attn @ plain_enc[0].float(), attn @ plain_enc[1].float()], dim=-1)
+        y_mask = seq_mask(y_len, cond.shape[1])
+        x = torch.randn(cond.shape[0], cond.shape[1], D, device=dev) * temperature
+        ctx = ctx_av = None
+        if any(tps):
+            extra = CLAB_DIM if self.decoder.clab_in is not None else 0
+            ctx = torch.zeros(B, cond.shape[1], D + 1 + extra, device=dev)
+            for b_, z in enumerate(pls):
+                if z is not None:
+                    ctx[b_, : tps[b_], :D] = z
+                    ctx[b_, : tps[b_], D] = 1.0
+            if anti_voice:  # each row's prompt with its own voice colour removed
+                ctx_av = ctx.clone()
+                for b_, z in enumerate(pls):
+                    if z is not None:  # (computed on the slice exactly as synthesize() does: bit-equal for one row)
+                        pl_ = ctx_av[b_:b_ + 1, : tps[b_], :D]
+                        ctx_av[b_:b_ + 1, : tps[b_], :D] = pl_ - pl_.mean(1, keepdim=True)
+        use_av = ctx_av is not None
+        use_cfg = guidance != 1.0
+        use_lg = label_guidance != 1.0 and any(a is not None for a in (style, volume, speed))
+        g_plain = gc(spk, None, None, None, lang) if use_lg else None
+        if g_plain is not None and g_dlv is not None:
+            g_plain = g_plain + g_dlv.to(g_plain.dtype)
+        sgw = torch.as_tensor(spk_guidance, dtype=torch.float32, device=dev).reshape(-1).expand(B)
+        use_sg = spk is not None and bool((sgw != 1.0).any())
+        use_bg = band_guidance != 1.0 and labels is not None and labels.get("band") is not None
+        g_lowband = None
+        if use_bg:
+            g_lowband = gc(spk, style, volume, speed, lang, **{**labels, "band": torch.zeros_like(labels["band"])})
+            if g_dlv is not None:
+                g_lowband = g_lowband + (g - gc(spk, style, volume, speed, lang, **labels))
+        use_wg = whisper_guidance != 1.0 and labels is not None and labels.get("whisper") is not None
+        g_normal = None
+        if use_wg:
+            g_normal = gc(spk, style, volume, speed, lang, **{**labels, "whisper": torch.zeros_like(labels["whisper"])})
+            if g_dlv is not None:
+                g_normal = g_normal + (g - gc(spk, style, volume, speed, lang, **labels))
+        g_nospk = gc(None, style, volume, speed, lang, **(labels or {})) if use_sg else None
+        if g_nospk is not None and g_dlv is not None:
+            g_nospk = g_nospk + g_dlv.to(g_nospk.dtype)
+        use_langg = lang_guidance != 1.0 and lang is not None
+        g_nolang = None
+        if use_langg:
+            g_nolang = gc(spk, style, volume, speed, None, **(labels or {}))
+            if g_dlv is not None:
+                g_nolang = g_nolang + (g - gc(spk, style, volume, speed, lang, **(labels or {})))
+        if g is None:
+            raise ValueError("synthesize_rows needs a global condition (a voice, a language or a label)")
+        decoder = self.fast_decoder if cond.is_cuda else self.decoder
+        rmem = rmask = has_r = None
+        rl, rm = padded(ref_seg)
+        if rl is not None and self.ref_enc is not None:
+            rmem, rmask, has_r = self.ref_memory(rl, rm)
+        ref_cache = {}
+
+        def refs(on):  # len(on) = passes x B rows, pass-major; rows without a reference are gated off
+            if rmem is None:
+                return None
+            k_ = tuple(on)
+            if k_ not in ref_cache:
+                n_ = len(on) // B
+                on_ = torch.as_tensor(on, dtype=torch.float32, device=dev) * has_r.repeat(n_)
+                if B == 1:  # (synthesize()'s stride-0 expand: the attention kernel differs from a real copy -- bit-equal)
+                    ref_cache[k_] = (rmem.expand(n_, -1, -1), rmask.expand(n_, -1), on_)
+                else:
+                    ref_cache[k_] = (rmem.repeat(n_, 1, 1), rmask.repeat(n_, 1), on_)
+            return ref_cache[k_]
+        use_np = ctx is not None and prompt_guidance != 1.0
+        g_np = g - pe.to(g.dtype) if (np_drop_pe and pe is not None) else g
+        pgw = (prompt_guidance - 1.0) if bool(has_p.all()) else (prompt_guidance - 1.0) * has_p.float()[:, None, None]
+        apg_prev = [None]
+        t_now = [0.0]
+
+        def cfg_combine(x_, tval, vc, vu):  # (synthesize()'s; it already works per row)
+            A = APG if apg is None else (apg or None)
+            if A is None:
+                if CFG_MODE:
+                    m_ = y_mask[..., None].to(vc.dtype)
+                    if CFG_MODE.get("zero_star"):
+                        s_ = (vc * vu * m_).sum((1, 2), keepdim=True) / (vu * vu * m_).sum((1, 2), keepdim=True).clamp(min=1e-8)
+                        vu = vu * s_
+                    v_ = vu + guidance * (vc - vu)
+                    phi = CFG_MODE.get("rescale", 0.0)
+                    if phi:
+                        n_ = m_.sum((1, 2), keepdim=True).clamp(min=1)
+                        sd = lambda q: (((q - (q * m_).sum((1, 2), keepdim=True) / n_) ** 2 * m_).sum((1, 2), keepdim=True) / n_).sqrt()  # noqa: E731
+                        v_ = phi * v_ * (sd(vc) / sd(v_).clamp(min=1e-8)) + (1 - phi) * v_
+                    return v_
+                return vu + guidance * (vc - vu)
+            one_t = (1 - tval).clamp(min=1e-3)
+            mu_c = x_ + one_t * vc
+            diff = one_t * (vc - vu)
+            if apg_prev[0] is not None:
+                diff = diff + A.get("beta", -0.3) * apg_prev[0]
+            apg_prev[0] = diff
+            m = y_mask[..., None].to(diff.dtype)
+            par = (diff * mu_c * m).sum((1, 2), keepdim=True) / (mu_c * mu_c * m).sum((1, 2), keepdim=True).clamp(min=1e-8) * mu_c
+            mu = mu_c + (guidance - 1.0) * ((diff - par) + A.get("eta", 0.5) * par)
+            return (mu - x_) / one_t
+
+        stacked = {}
+
+        def velocity(x_, tval):  # every guidance pass of every row in one decoder call (as velocity_batched)
+            zc = torch.zeros_like(ctx) if ctx is not None else None
+            P = [("c", g, cond, ctx)]
+            cfg_now = use_cfg and cfg_from <= t_now[0] < cfg_until
+            if cfg_now:
+                P.append(("u", g, torch.zeros_like(cond), zc))
+            for on, name, gv in ((use_lg, "lg", g_plain), (use_bg, "bg", g_lowband), (use_wg, "wg", g_normal),
+                                 (use_sg, "sg", g_nospk), (use_langg, "lang", g_nolang)):
+                if on:
+                    P.append((name, gv, cond, ctx))
+            if use_np and prompt_guidance_from <= t_now[0] < prompt_guidance_until:
+                P.append(("np", g_np, cond_np, zc))
+            if use_av and prompt_guidance_from <= t_now[0] < prompt_guidance_until:
+                P.append(("av", g, cond, ctx_av))
+            n = len(P)
+            key = tuple(q[0] for q in P)
+            if key not in stacked:
+                cat = lambda i: torch.cat([q[i] for q in P])  # noqa: E731
+                stacked[key] = (cat(2), torch.cat([y_mask] * n), cat(1), None if ctx is None else cat(3),
+                                refs([0.0 if q[0] in ("u", "np") else 1.0 for q in P for _ in range(B)]))
+            c_, m_, g_, x_ctx, r_ = stacked[key]
+            out = decoder(torch.cat([x_] * n), tval.expand(n * B), c_, m_, g_, ctx=x_ctx, beat=None, notes=None, ref=r_).float()
+            V = {q[0]: out[i * B:(i + 1) * B] for i, q in enumerate(P)}
+            vc = V["c"]
+            v = cfg_combine(x_, tval, vc, V["u"]) if cfg_now else vc
+            for on, name, w in ((use_lg, "lg", label_guidance), (use_bg, "bg", band_guidance),
+                                (use_wg, "wg", whisper_guidance), (use_langg, "lang", lang_guidance)):
+                if on:
+                    v = v + (w - 1.0) * (vc - V[name])
+            if use_sg:  # (per row: a row at weight 1 adds exactly nothing)
+                v = v + (sgw - 1.0)[:, None, None] * (vc - V["sg"])
+            if "np" in V:  # (rows without a prompt: none -- alone they'd have no prompt-guidance pass at all)
+                v = v + pgw * (vc - V["np"])
+            if "av" in V:
+                v = v + anti_voice * (vc - V["av"])
+            return v
+
+        if schedule is not None:
+            ts = torch.as_tensor(schedule, dtype=torch.float32, device=dev)
+            steps = len(ts) - 1
+        else:
+            u = torch.linspace(0, 1, steps + 1, device=dev)
+            ts = u + sway * (torch.cos(math.pi / 2 * u) - 1 + u)
+        pin_x0 = x / max(float(temperature), 1e-6) if (PROMPT_PIN and any(tps)) else None
+
+        def pin(x_, tv):
+            if pin_x0 is None:
+                return x_
+            x_ = x_.clone()
+            for b_, z in enumerate(pls):
+                if z is not None:
+                    tp = tps[b_]
+                    x_[b_, :tp] = (1 - (1 - self.cfg.sigma_min) * tv) * pin_x0[b_, :tp] + tv * z
+            return x_
+        ts_f = ts.tolist()
+        for i in range(steps):
+            x = pin(x, ts[i])
+            t_now[0] = ts_f[i]
+            dt = ts[i + 1] - ts[i]
+            if solver == "midpoint":
+                x_mid = pin(x + 0.5 * dt * velocity(x, ts[i]), ts[i] + 0.5 * dt)
+                t_now[0] = ts_f[i] + 0.5 * (ts_f[i + 1] - ts_f[i])
+                x = x + dt * velocity(x_mid, ts[i] + 0.5 * dt)
+            else:
+                x = x + dt * velocity(x, ts[i])
+            if PASS_HOOK is not None and getattr(PASS_HOOK, "thread", threading.get_ident()) == threading.get_ident():
+                PASS_HOOK(i + 1, steps)
+        # only each row's continuation, moved to frame 0
+        new_len = (y_len - torch.tensor(tps, device=dev)).clamp(min=1)
+        out = torch.zeros(B, int(new_len.max()), D, device=dev)
+        for b_ in range(B):
+            L = int(new_len[b_])
+            out[b_, :L] = x[b_, tps[b_]: tps[b_] + L]
+        return unpatchify(out, p), new_len * p
 
     @torch.no_grad()
     def convert(self, content, contour, g=None, g_nospk=None, prompt=None, ref_seg=None, steps=8, guidance=2.0,

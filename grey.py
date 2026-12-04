@@ -1,12 +1,14 @@
-"""Grey, the voice model, from the command line: text to speech, voice cloning from a recording, voice to voice.
+"""Grey, the voice model, from the command line: text to speech, voice cloning from a recording, voice to voice,
+conversations.
 Everything it writes is marked as AI-generated (a label in the WAV file + an inaudible watermark: dacts/marking.py).
 
-    python grey.py download v16plus                                  # a model -> models/ (python grey.py download --list)
+    python grey.py download v18-5                                    # a model -> models/ (python grey.py download --list)
     python grey.py speak "Hello there." -o hello.wav                 # Grey's own voice
     python grey.py speak "Hallo!" --voice lib_lena -o hallo.wav      # a built-in voice (python grey.py voices)
     python grey.py speak "Hi, it's me." --ref me.wav -o me_hi.wav    # your own voice from a recording (10-30 s)
     python grey.py vtv input.wav --voice vctk_p225 -o heron.wav      # the same words and timing, another voice
     python grey.py edit talk.wav "I said twelve, not seven." -o fixed.wav  # change words in a real recording (English)
+    python grey.py dialogue script.txt --voice-a expresso_ex01 --voice-b expresso_ex02 -o talk.wav  # a conversation (v18.5, English)
 """
 import argparse
 import sys
@@ -21,10 +23,10 @@ def pick_model(arg):
     if arg:
         p = Path(arg)
         return p if p.exists() else MODELS / (arg if arg.endswith(".pt") else f"{arg}.pt")
-    for name in ("v16plus", "v15plus", "v15xl-343k", "v14xl-beta", "v13xl-v", "smol-v145"):
+    for name in ("v18.5", "v18", "v16plus", "v15plus", "v15xl-343k", "v14xl-beta", "v13xl-v", "smol-v145"):
         if (MODELS / f"{name}.pt").exists():
             return MODELS / f"{name}.pt"
-    sys.exit("No model in models/. Get one first:  python grey.py download v16plus")
+    sys.exit("No model in models/. Get one first:  python grey.py download v18-5")
 
 
 def load(args):
@@ -123,6 +125,51 @@ def cmd_edit(a):
     print(f"wrote {a.out} (marked as AI-edited)")
 
 
+def cmd_dialogue(a):
+    """Grey Dialogue (Grey v18.5 and newer, dacts/dialogue_gen.py): a script of turns -- lines like "A: Hi there." /
+    "B: Hello." (C for a third talker) -- said as one conversation in a single pass: the model plans who speaks when,
+    each talker hears the others (their own row, on one shared clock), the mix pans them apart."""
+    import re
+    import torch
+    from dacts import dialogue_gen as DG
+    from dacts.marking import write_ai_wav
+    src = Path(a.script)
+    text = src.read_text(encoding="utf-8") if src.is_file() else a.script.replace("\\n", "\n")
+    lines = [(m.group(1).upper(), " ".join(m.group(2).split())) for m in
+             (re.match(r"\s*([ABCabc])\s*[:\-]\s*(.+)", ln) for ln in text.splitlines()) if m]
+    who = sorted({w for w, _ in lines})
+    if len(lines) < 2 or len(who) < 2:
+        sys.exit('A conversation needs at least two lines for two talkers, written like:  A: Hi there.  /  B: Hello.')
+    s, dev = load(a)
+    if getattr(s.model, "dialogue_rm", None) is None:
+        sys.exit("This model can't make conversations: use Grey v18.5 or newer (python grey.py download v18-5)")
+    voices = {}
+    for w in who:
+        ref, vid = getattr(a, f"ref_{w.lower()}"), getattr(a, f"voice_{w.lower()}")
+        if ref:  # a recording: its voice + its own words as the lead-in each talker continues from
+            p = reference(s, dev, ref, None, "en")
+            d = {"vector": s.model.global_cond.spk.weight[s.speakers["ref"]].detach().float().clone()}
+            if p is not None:
+                d.update(ref=p["latents"].float(), prompt=(p["latents"].float(), p["text"], p.get("lang") or "en"))
+            voices[w] = d
+        elif vid:
+            if vid not in s.speakers:
+                sys.exit(f"No built-in voice {vid!r}: python grey.py voices")
+            voices[w] = {"speaker": s.speakers[vid]}
+        else:
+            sys.exit(f"Pick a voice for talker {w}: --voice-{w.lower()} ID (python grey.py voices) or --ref-{w.lower()} recording.wav")
+    r = DG.generate(s, lines, voices, pace=a.pace, seed=1 if a.seed is None else a.seed, steps=a.steps,
+                    max_seconds=a.max_seconds, log=print)
+    write_ai_wav(a.out, r["mix"], 44100)
+    for t in r["turns"]:
+        print(f"  {t['start']:6.2f}-{t['end']:6.2f} s  {t['who']}: {t['text']}")
+    if a.stems:
+        stem = Path(a.out)
+        for w, x in r["stems"].items():
+            write_ai_wav(stem.with_name(f"{stem.stem}_{w}{stem.suffix or '.wav'}"), x, 44100)
+    print(f"wrote {a.out} ({r['seconds']:.1f} s, made in {r['gen_seconds']:.0f} s, marked as AI-generated)")
+
+
 def cmd_voices(a):
     s, _ = load(a)
     names = sorted(k for k in s.speakers if not str(k).startswith(("spare", "_")))
@@ -163,10 +210,20 @@ def main():
     p.add_argument("text", help="what it should say: the whole new sentence")
     p.add_argument("--old-text", help="what it says now (else transcribed with Whisper)")
     p.set_defaults(fn=cmd_edit)
+    p = sub.add_parser("dialogue", parents=[common], help="a conversation between two or three voices (Grey v18.5, English)")
+    p.add_argument("script", help='a text file (or the text itself) with lines like "A: Hi there." / "B: Hello."')
+    for w in "abc":
+        p.add_argument(f"--voice-{w}", help=f"talker {w.upper()}: a built-in voice id")
+        p.add_argument(f"--ref-{w}", help=f"talker {w.upper()}: a recording of the voice (10-30 s; only voices you may use)")
+    p.add_argument("--pace", choices=["snappy", "natural"], default="snappy",
+                   help="snappy: short pauses between turns (default); natural: as Grey learned them")
+    p.add_argument("--stems", action="store_true", help="also write one file per talker (<out>_A.wav ...)")
+    p.add_argument("--max-seconds", type=float, default=120.0, help="refuse scripts that would run longer")
+    p.set_defaults(fn=cmd_dialogue)
     p = sub.add_parser("voices", parents=[common], help="list a model's built-in voices")
     p.set_defaults(fn=cmd_voices)
     p = sub.add_parser("download", help="download a model from thisvoiceisai.com")
-    p.add_argument("name", nargs="?", default="v16plus")
+    p.add_argument("name", nargs="?", default="v18-5")
     p.add_argument("--list", action="store_true")
     p.set_defaults(fn=cmd_download)
     a = ap.parse_args()

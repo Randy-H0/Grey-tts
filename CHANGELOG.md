@@ -2,6 +2,15 @@
 
 Grey's model versions, newest first. Every model is downloadable: `python grey.py download --list`.
 
+## v18.5 + Dialogue — December 2026
+- 💬 **Conversations** (`grey.py dialogue`, `dacts.dialogue_gen`): two or three voices talking, made in one pass. A small
+  turn-taking model plans when each line starts; every talker hears the others while it speaks.
+- 🎯 **Closer voice clones**: v18 trained further with a voice critic on the website's cloning path.
+  English voice match 0.655 → 0.683 on our 136-clip set (cloning the way the website does).
+
+## v18 — November 2026
+- Closer voice clones than v16+, clearer Ukrainian.
+
 ## Speech editing — November 2026 (code, works with v16+)
 - ✂️ **Change words in a real recording** (`grey.py edit`, `dacts.edit.edit_speech`): the new sentence is compared with
   what the recording says; for each change Grey says a short phrase again (the new words plus a neighbour or two, in the

@@ -177,6 +177,9 @@ def load_optimizer_by_name(opt, ck, model, missing):
     # in its own group, spk_lr_mult), minus the new params -- not param_groups(model), which keeps the table inside
     # group 1 (that misaligned every param after it: "params, grads, exp_avgs ... must have same dtype")
     param_name = {id(p): n for n, p in model.named_parameters()}
+    for g_ in opt.param_groups:  # (12-02) the voice table's 1-number stand-in (cfg.row_adam_table) holds the table's slot:
+        for p in g_["params"]:   # it goes by the table's name, as ckpt_param_order() names that slot in the checkpoint
+            param_name.setdefault(id(p), "global_cond.spk.weight")
     if removed or len(opt.param_groups) != len(ck["opt"]["param_groups"]):  # parameters gone since the checkpoint (e.g.
         # singing inputs switched off), or regrouped (11-17: a new group moves params to the end): its own order, by name
         old_names = ckpt_param_order(ck)
@@ -451,6 +454,14 @@ def main():
     vocab = src["model"]["encoder.emb.weight"].shape[0] if src else T.VOCAB_SIZE  # English-only runs: smaller vocab
     model = DacTTS(cfg, vocab).to(dev)
     _st("model built")
+    dlg = None
+    if getattr(cfg, "dialogue_every", 0) > 0:  # (12-02) Grey Dialogue: partner look-ups + <listen>/<voc> offsets, zero start
+        from dacts import dialogue as DLG
+        DLG.attach(model, turn_timing=bool(getattr(cfg, "dialogue_timing", False)))
+        dlg = DLG.DialogueData(Path(cfg.dialogue_dir), speakers, seed=int(time.time()) % 100000,  # (run from the repo root)
+                               exclude=set(filter(None, str(getattr(cfg, "exclude_speakers", "") or "").split(","))))
+        print(f"dialogue: every {cfg.dialogue_every} steps, {cfg.dialogue_groups} conversation(s) per step; "
+              f"{len(dlg)} conversations usable ({dlg.skipped} with an unknown voice left out)", flush=True)
     if getattr(cfg, "grad_ckpt", False):  # (11-17) recompute decoder activations in the backward pass: less memory
         import functools
         import torch.utils.checkpoint as _ckp  # (wraps each decoder block here: model.py stays as the main runs compiled it)
@@ -531,7 +542,8 @@ def main():
         if step < cfg.warmup:
             return (step + 1) / cfg.warmup
         p = min(1.0, (step - cfg.warmup) / max(1, cfg.max_steps - cfg.warmup))
-        return 0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * p))
+        f = float(getattr(cfg, "lr_floor", 0.1))  # (12-04 v18enh2: 0.2)
+        return f + (1.0 - f) * 0.5 * (1 + math.cos(math.pi * p))
 
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_at)
     head_opt = head_sched = None
@@ -549,6 +561,10 @@ def main():
         ema.load_state_dict(ck["ema"] if ck.get("ema") is not None else ck["model"], strict=False)
         if missing:
             print(f"resume: new parameters start fresh: {sorted({k.rsplit('.', 2)[0] for k in missing})}")
+        if dlg is not None and "dialogue_tok.weight" in missing:  # (12-02) <voc> starts as "some sound", not BLANK
+            DLG.init_tokens(model)
+            if ema is not model:
+                DLG.init_tokens(ema)
         load_optimizer_by_name(opt, ck, model, missing)
         if row_opt is not None:  # (11-24) the table's state: the ring's own, else converted once from the dense AdamW's
             opt.state.pop(row_dummy, None)
@@ -579,6 +595,10 @@ def main():
         # (11-18, a user's full fine-tune: KeyError 'ema') the app's downloads are slimmed copies with only "model" (= the
         # averaged weights): start the average from those
         ema.load_state_dict(init["ema"] if init.get("ema") is not None else init["model"], strict=False)
+        if dlg is not None and "dialogue_tok.weight" not in init["model"]:  # (12-02) <voc> starts as "some sound"
+            DLG.init_tokens(model)
+            if ema is not model:
+                DLG.init_tokens(ema)
         print(f"initialized from {args.init} (grown from {init.get('grown_from')})")
     # 2026-11-12 (you: "it doesn't need to be that full"): the loaded checkpoint stayed in RAM for the whole run -- a
     # second copy of every weight (+ the optimizer's state on a resume); nothing below reads it
@@ -648,6 +668,19 @@ def main():
             raise SystemExit("critic_asr needs critic_group > 1 (the word critic lives in the grouped path)")
         critic.group = max(1, int(getattr(cfg, "critic_group", 1)))
         critic.bf16 = bool(getattr(cfg, "critic_bf16", False))  # (2026-11-09) decode + fingerprint in bf16
+        critic.guidance, critic.pg = float(getattr(cfg, "critic_guidance", 1.0)), float(getattr(cfg, "critic_pg", 1.0))
+        critic.cfg_from = float(getattr(cfg, "critic_cfg_from", 0.0))
+        critic.cfg_until = float(getattr(cfg, "critic_cfg_until", 1.0))
+        if critic.guidance != 1.0 or critic.pg != 1.0:
+            print(f"critic: guided rollout, {critic.steps} steps, guidance {critic.guidance} for t {critic.cfg_from}..{critic.cfg_until}, "
+                  f"prompt guidance {critic.pg} (extra passes without gradient)", flush=True)
+        critic.top, critic.top_w, critic.last_top = None, float(getattr(cfg, "critic_top_weight", 0.0)), None
+        if critic.top_w > 0:  # (2026-11-30) top-band audio judge on the critic's takes (dacts/top_judge.py)
+            if critic.group < 2:
+                raise SystemExit("critic_top_weight needs critic_group > 1 (it lives in the grouped path)")
+            from dacts.top_judge import TopCritic
+            critic.top = TopCritic(dev, warm=int(getattr(cfg, "critic_top_warm", 200)))
+            print(f"critic: top-band judge on, weight {critic.top_w}, judge-only for the first {critic.top.warm} calls", flush=True)
         if cfg.critic_fast or getattr(cfg, "critic_compile", ""):  # (the compiled decoder also meets the critic's shapes / grad modes: room for more variants)
             import torch._dynamo.config as dcfg
             for k in ("recompile_limit", "cache_size_limit"):
@@ -743,7 +776,8 @@ def main():
                    ck_path)
         if lap_state is not None:  # (11-24) where the lap stands, matching the step just saved
             (out / "lap.json").write_text(json.dumps(lap_state), encoding="utf-8")
-        if Path("models").is_dir() and not args.ckpt_dir:  # project's models/ folder: what the website loads
+        # (12-01) models/<name>.pt.locked = a site model promoted by hand (v18 = 1.2M): v18enh's saves overwrote it
+        if Path("models").is_dir() and not args.ckpt_dir and not (Path("models") / f"{out.name}.pt.locked").exists():  # project's models/ folder: what the website loads
             w = {k: (v.half() if v.is_floating_point() else v) for k, v in _plain(ema.state_dict()).items()}
             tmp = Path("models") / f"{out.name}.tmp"
             torch.save({"model": w, "ema": w, "step": step, "cfg": cfg.to_dict(), "latent": latent.state(),
@@ -830,7 +864,8 @@ def main():
         return codes_g, vtv_feat.batch(codes_g, b[3], _vtv_n(len(b[3])), cfg.vtv_shift, exact=(
             cfg.vtv_exact_prob, cfg.vtv_exact_shift, cfg.vtv_exact_seg, cfg.patch, b[9].get("known_len"))
             if cfg.vtv_exact_prob > 0 else None, force=vf,
-            force_exact=cfg.vtv_only_exact if cfg.vtv_only_exact >= 0 else None)
+            force_exact=cfg.vtv_only_exact if cfg.vtv_only_exact >= 0 else None,
+            never=(b[9]["alt_tgt"] == 3) if "alt_tgt" in b[9] else None)  # (12-04) teacher takes: never VTV rows
     use_ahead = vtv_feat is not None and torch.cuda.is_available() and os.environ.get("VTV_AHEAD", "0") == "1"  # (off: measured slower 11-07, the GIL)
     if use_ahead:
         from dacts.ahead import Ahead
@@ -860,6 +895,7 @@ def main():
               f"(weights, their average, side models; the optimizer's state comes with the first steps)", flush=True)
     _st_first = step
     _lap_first = True
+    gn_speech = None  # (12-02) the last speech step's grad norm, for the log line
     while step < cfg.max_steps:
         if lap_state is not None and not _lap_first:  # (11-24) the sampler moved on to its next lap
             lap_state.update(lap=int(sampler.lap), pos=0)
@@ -916,6 +952,22 @@ def main():
                 hints["word_max"] = int(ctx["word_ids"].max().clamp(min=0))
             tokens, x_len, y_len = (t.to(dev, non_blocking=True) for t in (tokens, x_len, y_len))
             codes = pre[0] if isinstance(pre, tuple) else codes.to(dev, non_blocking=True)
+            dlg_now = dlg is not None and step > 0 and step % cfg.dialogue_every == 0
+            if dlg_now:  # (12-02 Grey Dialogue) this step trains on conversations instead of the loader's batch
+                db = dlg.batch(cfg.dialogue_groups)
+                x_len_cpu, y_len_cpu = db["x_len"], db["y_len"]
+                tokens, x_len, y_len = db["tokens"].to(dev), db["x_len"].to(dev), db["y_len"].to(dev)
+                codes, spk, pre = db["lat"].to(dev), db["spk"], None
+                _b = len(db["texts"])
+                style = volume = speed = torch.full((_b,), float("nan"))
+                lang = torch.full((_b,), T.LANGS["en"], dtype=torch.long)
+                _wid = torch.full(db["tokens"].shape, -1, dtype=torch.long)
+                for _i in range(_b):
+                    _n = int(db["x_len"][_i])
+                    _wid[_i, :_n] = torch.tensor(T.word_ids(db["tokens"][_i, :_n].tolist()))
+                ctx = {"labels": {}, "texts": db["texts"], "prev_texts": [""] * _b, "word_ids": _wid}
+                hints = {"labels_ok": {"style": False, "volume": False, "speed": False}, "text_any": True,
+                         "word_max": int(_wid.max().clamp(min=0))}
             nb = dict(non_blocking=True)  # (pinned by the loader: a blocking copy would wait for all queued GPU work)
             diag = {"bi": bi, "x_len": x_len_cpu, "y_len": y_len_cpu, "spk": spk, "lang": lang, "ctx": ctx}  # (CPU, for nan_batches)
             vtv_force = vtv_only_spk[spk.clamp(0, len(vtv_only_spk) - 1)] & (spk >= 0) if vtv_only_spk is not None else None
@@ -950,16 +1002,20 @@ def main():
                                          and step % cfg.critic_harvest_every == 0)
                     model._critic_edit_only = model._critic_now
                 model._critic_alt = ctx["alt_tgt"].to(dev, non_blocking=True) if "alt_tgt" in ctx and model._critic_now else None
+                if dlg_now:  # (no critic harvest, no voice-to-voice rows on a conversation step)
+                    model._critic_now, model._critic_edit_only, model._critic_alt = False, False, None
                 if isinstance(pre, BaseException):
                     raise pre  # (the ahead thread's failure, e.g. out of memory: handled here as the inline call's was)
-                vtv = pre[1] if pre is not None else vtv_feat.batch(codes, y_len_cpu, _vtv_n(len(y_len_cpu)), cfg.vtv_shift, exact=(  # (exact pitch: 2026-10-31)
+                vtv = None if dlg_now else pre[1] if pre is not None else vtv_feat.batch(codes, y_len_cpu, _vtv_n(len(y_len_cpu)), cfg.vtv_shift, exact=(  # (exact pitch: 2026-10-31)
                     cfg.vtv_exact_prob, cfg.vtv_exact_shift, cfg.vtv_exact_seg, cfg.patch, ctx.get("known_len"))
                     if cfg.vtv_exact_prob > 0 else None, force=vtv_force,  # (sing_* rows: always, cfg.vtv_only_prefix)
-                    force_exact=cfg.vtv_only_exact if cfg.vtv_only_exact >= 0 else None) if vtv_feat is not None else None
+                    force_exact=cfg.vtv_only_exact if cfg.vtv_only_exact >= 0 else None,
+                    never=(ctx["alt_tgt"] == 3) if "alt_tgt" in ctx else None) if vtv_feat is not None else None  # (12-04) teacher takes: never VTV rows
                 if timed:
                     vtv_ev.record()
                     _pk("vtv")
-                with torch.autocast("cuda", dtype=torch.bfloat16):
+                import contextlib as _cl
+                with torch.autocast("cuda", dtype=torch.bfloat16), (DLG.dialogue_step(model, db) if dlg_now else _cl.nullcontext()):
                     losses = model(tokens, x_len, y, y_len // cfg.patch, spk, style, volume, speed, lang,
                                    codes=codes if head_opt is not None else None, lm=lmf,
                                    labels={k: v.to(dev, **nb) for k, v in ctx["labels"].items() if getattr(cfg, f"use_{k}", False)
@@ -981,7 +1037,18 @@ def main():
                                    prompt_patch_labels=ctx["prompt_patch_labels"].to(dev, **nb) if "prompt_patch_labels" in ctx else None,
                                    prompt_token_labels=ctx["prompt_token_labels"].to(dev, **nb) if "prompt_token_labels" in ctx else None,
                                    hints=hints, vtv=vtv)
+                if dlg_now and getattr(model, "dialogue_rm", None) is not None:  # (12-02) dur = DialogueRM's loss here:
+                    losses.update(getattr(model, "_turn_parts", {}))  # Swift-RM learns the conversation's timing (lengths
+                    model._turn_parts = {}                            # + turn onsets; <listen> lengths are not targets)
+                elif dlg_now:  # (Swift-RM does not learn <listen> lengths: the dialogue timing is planned elsewhere)
+                    losses["dur"] = losses["dur"] * 0
+                if dlg_now:
+                    losses["dlg_fm"], losses["dlg_prior"] = losses["fm"].detach(), losses["prior"].detach()
+                    losses["dlg_on"] = torch.ones((), device=dev)
                 loss = losses["prior"] + losses["dur"] + losses["fm"] + losses.get("code", 0.0)
+                if dlg_now:  # (12-02, you: "The losses are changing a lot") the log's fm / prior / dur stay SPEECH-only:
+                    for k_ in ("fm", "prior", "dur"):  # conversation steps report as dlg_*, and the speech keys are
+                        losses.pop(k_, None)            # averaged over speech steps only (n_good - n_d below)
                 if "repa" in losses:
                     loss = loss + cfg.repa_weight * losses["repa"]
                 if "spk_repa" in losses:
@@ -1074,6 +1141,13 @@ def main():
                             losses["critic2" + sfx] = critic.last_cos2  # (logged: the second verifier's voice match, ERes2NetV2)
                         if critic.last_word is not None:
                             losses["wordcrit" + sfx] = critic.last_word  # (logged: KL real-vs-take letters, word critic)
+                        if getattr(critic, "top", None) is not None and critic.top.last and not sfx:  # (logged: top-band judge; it skips word-gap calls)
+                            losses["top_acc" + sfx] = torch.tensor(critic.top.last["top_acc"])  # judge right on 0.5 = fooled
+                            losses["top_d" + sfx] = torch.tensor(critic.top.last["top_d"])  # the judge's own loss (1.5 = at chance, 3 resolutions)
+                            if "top_ratio" in critic.top.last:  # top-band push vs the voice terms' (on the audio): the latest, not summed
+                                critic.top.ratio_last = critic.top.last.pop("top_ratio")
+                            if critic.last_top is not None:
+                                losses["topcrit" + sfx] = critic.last_top  # the take's top-band GAN loss (+ guard)
                         if critic.last_contrast is not None:  # (logged: contrast loss, weight on wrong prompts, margin)
                             c_ = critic.last_contrast.unbind()
                             losses["contrast" + sfx], losses["c_wrong" + sfx], losses["c_margin" + sfx] = c_
@@ -1103,6 +1177,10 @@ def main():
             if cpool is not None and cp["last"] == step:  # (11-24) a critic call ran: main and critic already sized apart
                 clip_ = cfg.critic_safety_clip or math.sqrt(1.0 + cfg.critic_pull ** 2)
             gn = torch.nn.utils.clip_grad_norm_(main_params, clip_)
+            if dlg_now:  # (12-02, Solver) conversation steps' grad norm logged apart (dlg_gn): the printed gn stays speech's
+                losses["dlg_gn"] = gn.detach()
+            else:
+                gn_speech = gn
             if head_opt is None:  # 2026-10-22 (speed): checked on the GPU, read a step later (check_bad); never applied
                 bad = (~(torch.isfinite(gn) & torch.isfinite(loss.detach()))).float()  # (0-dim, like the optimizer's step counters)
                 opt.found_inf, opt.grad_scale = bad, None  # the fused AdamW skips the whole update when bad = 1
@@ -1202,10 +1280,14 @@ def main():
                 n_good = max(1.0, float(n_ok))
                 # (11-14 Solver) critic values: mean over the critic steps that actually ran (crit_on), not over every slot;
                 # crit_ran = the share of critic slots that ran (empty windows / no eligible rows skip the critic)
-                CK = ("critic", "critic2", "wordcrit", "contrast", "c_wrong", "c_margin", "gnf", "gnc", "crit_n", "crit_pull", "crit_weak")
+                CK = ("critic", "critic2", "wordcrit", "contrast", "c_wrong", "c_margin", "gnf", "gnc", "crit_n", "crit_pull", "crit_weak",
+                      "top_acc", "top_d", "topcrit")  # (11-30: the top judge's values only exist on critic steps)
                 n_c = float(acc.pop("crit_on", 0.0))
                 n_e = float(acc.pop("crit_on_e", 0.0))  # (11-22) word-gap critic steps: their own divisor
-                acc = {k: float(v) / (max(1.0, n_c) if k in CK else max(1.0, n_e) if k[:-2] in CK and k.endswith("_e") else n_good)
+                n_d = float(acc.pop("dlg_on", 0.0))  # (12-02) conversation steps: dlg_* averaged over those only
+                acc = {k: float(v) / (max(1.0, n_c) if k in CK else max(1.0, n_e) if k[:-2] in CK and k.endswith("_e")
+                                      else max(1.0, n_d) if k.startswith("dlg_")
+                                      else max(1.0, n_good - n_d) if k in ("fm", "prior", "dur") else n_good)
                        for k, v in acc.items()}
                 acc["crit_ran"] = (n_c + n_e) / max(1.0, n_good / (cfg.critic_every if cpool is None else cfg.critic_gap))
                 if cpool is not None:  # (11-24) pool sizes and the critic's weight this block
@@ -1214,6 +1296,8 @@ def main():
                     acc["crit_nc_e"] = sorted(cp["nc"][True])[len(cp["nc"][True]) // 2]
                 if n_e:
                     acc["crit_e"] = n_e  # (how many critic steps this block judged word gaps)
+                if critic is not None and getattr(critic, "top", None) is not None and getattr(critic.top, "ratio_last", None) is not None:
+                    acc["top_ratio"] = critic.top.ratio_last  # (the latest reading: it is taken every 20th judge call)
                 n_ok = 0.0
                 msg = " ".join(f"{k} {v:.4f}" for k, v in acc.items())
                 peak = max(mem_pk["hold"], torch.cuda.max_memory_allocated()) / 2**30 if torch.cuda.is_available() else 0.0
@@ -1236,7 +1320,7 @@ def main():
                 h_now = heard["clips_s"] + heard["prompts_s"]  # (11-24 stage 0) seconds of audio learned per second
                 aud_s = (h_now - heard.get("_prev_log", h_now)) / max(dt, 1e-6)
                 heard["_prev_log"] = h_now
-                print(f"step {step} | {msg} | gn {gn:.2f} | lr {sched.get_last_lr()[0]:.2e} | {cfg.log_every / dt:.1f} it/s | aud/s {aud_s:.0f} | peak {peak:.1f} GB res {res:.1f}{ph}{am}")
+                print(f"step {step} | {msg} | gn {(gn if gn_speech is None else gn_speech):.2f} | lr {sched.get_last_lr()[0]:.2e} | {cfg.log_every / dt:.1f} it/s | aud/s {aud_s:.0f} | peak {peak:.1f} GB res {res:.1f}{ph}{am}")
                 try:
                     heard_f.write_text(json.dumps({**{k: v for k, v in heard.items() if not k.startswith("_")}, "step": step}), encoding="utf-8")
                 except OSError:

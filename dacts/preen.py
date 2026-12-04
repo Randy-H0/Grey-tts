@@ -49,6 +49,27 @@ class PreenBank:
                     self.noise[kind] = (z[f"{kind}_audio"], z[f"{kind}_offsets"])
             if "demand_place" in z:
                 self.place = z["demand_place"]
+        # (v4.1, 11-29) background voices (tools/preen_voice_bank.py: EARS yelling / crying / laughing / shouting / a
+        #  single talker) and sound events (tools/preen_event_bank.py: FSD50K CC0 / CC-BY clips: babies, dogs, TV, ...)
+        self.kinds = {}
+        for name in ("voices", "events"):
+            f2 = BANK / f"{name}_bank.npz"
+            if f2.exists():
+                z2 = np.load(f2)
+                self.noise[name] = (z2[f"{name}_audio"], z2[f"{name}_offsets"])
+                self.kinds[name] = z2[f"{name}_kind"]
+        # (Solver 11-29: a dry breath or sigh close to the mic can't be told from the talker's own, and you want breathing
+        #  KEPT -- those two kinds are never mixed in as noise)
+        self._event_kinds = sorted(set(self.kinds["events"].tolist()) - {"Breathing", "Sigh"}) if "events" in self.kinds else []
+
+    def excerpt(self, name, kinds=None):
+        """One whole excerpt (not tiled) of these kinds, on the device."""
+        audio, off = self.noise[name]
+        if not kinds and name == "events":  # (11-29: FSD50K is 27 % musical instruments -- pick a KIND first, so babies,
+            kinds = [random.choice(self._event_kinds)]  # dogs, doors, alarms ... come up as often as music)
+        ok = np.flatnonzero(np.isin(self.kinds[name], list(kinds))) if kinds else np.arange(len(off) - 1)
+        i = int(random.choice(ok)) if len(ok) else random.randrange(len(off) - 1)
+        return torch.from_numpy(audio[off[i]: off[i + 1]].astype(np.float32)).to(self.device)
 
     def room(self, rt=(0.0, 9.0), dist=(0.0, 99.0)):
         """A simulated room whose echo time and mic distance fall in these ranges (any room if none does)."""
@@ -301,6 +322,115 @@ if os.environ.get("PREEN_V3") == "1":
                       "echoey_room": 7})
 
 
+# Preen v4 = Preen + Plume in one restore model (11-29, you: "I really want preen and prune to be amazing"; Solver:
+# merge them). Plume's job as scenarios: speech that is clean but band-limited (a low sample rate, a low-bitrate file, a
+# plain low-pass at ANY cut-off 2-16 kHz with a random slope -- Plume only ever saw five fixed cut-offs and clean tapers),
+# and band-limited + a little noise. PREEN_V4=1 adds them.
+if os.environ.get("PREEN_V4") == "1":
+    SCENARIOS.update({"quiet_room": 20, "clean": 6, "home_studio": 10, "vlog": 6, "lavalier": 6, "old_web_file": 5,
+                      "echoey_room": 7, "band_limited": 16, "band_limited_noisy": 6})
+
+
+if os.environ.get("PREEN_V41") == "1":  # (11-29, you: "I can still hear background yelling, talking, babies, dogs")
+    SCENARIOS.update({"talker_over": 14, "home_chaos": 14, "tv_background": 6})
+    if (BANK / "events_bank.npz").exists():
+        SCENARIOS.update({"sound_events": 16})
+
+
+if os.environ.get("PREEN_ONLY"):  # (v4.1 batches: only these scenarios -- the older pairs already cover the rest)
+    _keep = os.environ["PREEN_ONLY"].split(",")
+    for _k in list(SCENARIOS):
+        if _k not in _keep:
+            del SCENARIOS[_k]
+
+
+def _place(seg, n, dev, start=None):
+    """seg somewhere in an n-sample track (10 ms fades), silent elsewhere."""
+    out = torch.zeros(n, device=dev)
+    seg = seg[: n]
+    m = len(seg)
+    s = random.randrange(0, n - m + 1) if start is None else min(start, n - m)
+    f = min(480, m // 4)
+    if f > 0:
+        ramp = torch.linspace(0, 1, f, device=dev)
+        seg = seg.clone()
+        seg[:f] *= ramp
+        seg[-f:] *= ramp.flip(0)
+    out[s: s + m] = seg
+    return out
+
+
+def _add(x, nz, snr):
+    """Mix at this SNR measured over the part where nz is present (a burst stays as loud as asked, however short)."""
+    act = nz.abs() > 1e-6
+    if not bool(act.any()):
+        return x
+    p_x = (x ** 2).mean().clamp(min=1e-10)
+    p_n = (nz[act] ** 2).mean().clamp(min=1e-10)
+    return x + nz * torch.sqrt(p_x / (p_n * 10 ** (snr / 10)))
+
+
+def talker_track(n, bank, others, dev):
+    """One other person talking for part of the clip (30-100 %): a voice from the batch (another dataset speaker) or an
+    EARS talker, sometimes from further away in the room."""
+    cand = [y for y in others if len(y) > 48000]
+    if cand and random.random() < 0.6:
+        v = random.choice(cand)
+    elif "voices" in bank.noise:
+        v = bank.excerpt("voices", ["talker", "interject", "emotional"])
+    else:
+        return None
+    m = int(n * random.uniform(0.3, 1.0))
+    v = torch.cat([v] * (m // max(1, len(v)) + 1))[:m]
+    if random.random() < 0.5:
+        v = convolve(v, bank.room((0.3, 1.5), (1.0, 4.0)))[:m]
+    return _place(v, n, dev)
+
+
+def bursts_track(n, bank, dev, kinds, k=(1, 4)):
+    tr = torch.zeros(n, device=dev)
+    for _ in range(random.randint(*k)):
+        e = bank.excerpt("voices", kinds)
+        if random.random() < 0.6:
+            e = convolve(e, bank.room((0.2, 1.2), (0.5, 4.0)))[: len(e)]
+        tr = tr + _place(e, n, dev) * random.uniform(0.5, 1.5)
+    return tr
+
+
+def events_track(n, bank, dev, k=(1, 5)):
+    tr = torch.zeros(n, device=dev)
+    for _ in range(random.randint(*k)):
+        e = bank.excerpt("events")
+        if len(e) > n:
+            s = random.randrange(0, len(e) - n + 1)
+            e = e[s: s + n]
+        tr = tr + _place(e, n, dev) * random.uniform(0.4, 1.6)
+    return tr
+
+
+def band_limit(x):
+    """One of the ways real files lose their top end, all with full-band targets."""
+    n = len(x)
+    how = random.choice(["rate", "rate", "lowpass", "lowpass", "codec"])
+    if how == "rate":
+        sr2 = random.choice([8000, 11025, 12000, 16000, 16000, 22050, 24000, 32000])
+        y = AF.resample(AF.resample(x[None], SR, sr2), sr2, SR)[0][:n]
+        tag = f"sr{sr2}"
+    elif how == "lowpass":
+        k = math.exp(random.uniform(math.log(2000), math.log(16000)))
+        w = random.uniform(50, 1500)  # the filter's slope: from a brick wall to a gentle roll-off
+        X = torch.fft.rfft(x)
+        f = torch.fft.rfftfreq(n, 1 / SR).to(x.device)
+        y = torch.fft.irfft(X * (0.5 + 0.5 * torch.cos(torch.pi * torch.clamp((f - k + w / 2) / w, 0, 1))), n=n)
+        tag = f"lp{k / 1000:.1f}k"
+    else:
+        y, tag = codec(x, random.choice(["mp3", "mp3", "aac", "opus_voip", "amrwb", "g722"]))
+        tag = tag or "codec_failed"
+    if len(y) < n:
+        y = torch.cat([y, y.new_zeros(n - len(y))])
+    return y, tag
+
+
 def wind(n, device):
     """Wind on a mic: brown noise below ~300 Hz in gusts."""
     nz = AF.lowpass_biquad(coloured_noise(n, device, -2.0)[None], SR, random.uniform(120, 350))[0]
@@ -313,6 +443,16 @@ def wind(n, device):
 
 
 def preen_damage(x, bank, others=()):
+    """PREEN_FORCE_BAND=1 (11-29, you: "the hifi pairs need low bandwidth with noises etc so it can handle it"): every
+    scenario's damage, then a bandwidth loss on top when the scenario did not already cut the top end."""
+    y, done = _preen_damage(x, bank, others)
+    if os.environ.get("PREEN_FORCE_BAND") == "1" and not any(str(t).startswith(("sr", "lp")) for t in done):
+        y, tag = band_limit(y)
+        done = done + [tag]
+    return y, done
+
+
+def _preen_damage(x, bank, others=()):
     """x: (N,) clean studio speech, 48 kHz, on the GPU -> (damaged copy, what was done). One realistic SCENARIO per
     clip (owner 2026-10-27: "a lot of random ways to make it sound bad, also include a lot of phone filters with echo
     etc, make sure to try to make it as realistic as you can ... music is allowed, background chatter too, just don't
@@ -323,6 +463,88 @@ def preen_damage(x, bank, others=()):
     done = [scen]
     if scen == "clean":
         return x, done
+    if scen == "talker_over":  # someone else talking over the speaker, from as loud as them to well below
+        if random.random() < 0.5:
+            x = convolve(x, bank.room((0.15, 0.7), (0.2, 1.2)))
+        t = talker_track(n, bank, others, dev)
+        if t is not None:  # (Solver 11-29: at 0-5 dB a dry voice of the same quality can't be told from the main one:
+            x = _add(x, t, random.uniform(6, 20))  # 6 dB down at least)
+            done.append("talker")
+        if random.random() < 0.5:
+            x, tag = ambience(x, bank, random.choice(["D", "O", "P"]), random.uniform(15, 40), others, 0.0, 0.0)
+            done.append(tag)
+        if random.random() < 0.4:
+            x, tag = codec(x, random.choice(["aac", "opus_voip", "mp3", "amrwb"]))
+            done.append(tag or "codec_failed")
+        if random.random() < 0.3:  # (11-29, you on clip 33: real files have it ALL at once -- room, noise AND a cut top end)
+            x, tag = band_limit(x)
+            done.append(tag)
+        return x, done
+    if scen == "home_chaos":  # a lively home: kids / people yelling, crying, laughing in the room, a TV, house sounds
+        x = convolve(x, bank.room((0.2, 0.9), (0.2, 1.5)))
+        if "voices" in bank.noise:
+            x = _add(x, bursts_track(n, bank, dev, ["yell", "cry", "laugh", "cheer", "shout", "interject"]),
+                     random.uniform(-3, 15))
+            done.append("voices")
+        if "events" in bank.noise and random.random() < 0.7:
+            x = _add(x, events_track(n, bank, dev, (1, 3)), random.uniform(0, 18))
+            done.append("events")
+        if random.random() < 0.4:
+            t = talker_track(n, bank, others, dev)
+            if t is not None:
+                x = _add(x, t, random.uniform(5, 20))
+                done.append("talker")
+        x, tag = ambience(x, bank, "D", random.uniform(20, 45), others, 0.0, 0.0)
+        done.append(tag)
+        if random.random() < 0.5:
+            x, tag = codec(x, random.choice(["aac", "aac", "mp3", "opus_voip"]))
+            done.append(tag or "codec_failed")
+        if random.random() < 0.3:  # (11-29, you on clip 33: real files have it ALL at once -- room, noise AND a cut top end)
+            x, tag = band_limit(x)
+            done.append(tag)
+        return x, done
+    if scen == "tv_background":  # a TV / radio: music and speech through small speakers, in the room
+        tv = torch.zeros(n, device=dev)
+        if "musan_music" in bank.noise and random.random() < 0.6:
+            tv = tv + bank.get("musan_music", n)
+        t = talker_track(n, bank, others, dev)
+        if t is not None:
+            tv = tv + t * random.uniform(0.5, 2.0)
+        tv = band(tv, random.uniform(120, 300), random.uniform(5000, 9000))
+        tv = convolve(tv, bank.room((0.3, 1.0), (1.5, 4.0)))[:n]
+        x = _add(x, tv, random.uniform(3, 20))
+        done.append("tv")
+        if random.random() < 0.5:
+            x, tag = codec(x, random.choice(["aac", "mp3", "opus_voip"]))
+            done.append(tag or "codec_failed")
+        if random.random() < 0.3:  # (11-29, you on clip 33: real files have it ALL at once -- room, noise AND a cut top end)
+            x, tag = band_limit(x)
+            done.append(tag)
+        return x, done
+    if scen == "sound_events":  # babies, dogs, doors, dishes, phones, sirens ... (FSD50K), in an ordinary place
+        if random.random() < 0.6:
+            x = convolve(x, bank.room((0.15, 0.8), (0.2, 1.5)))
+        x = _add(x, events_track(n, bank, dev), random.uniform(-2, 18))
+        done.append("events")
+        if random.random() < 0.5:
+            x, tag = ambience(x, bank, random.choice(["D", "O", "S", "P"]), random.uniform(15, 40), others, 0.03, 0.08)
+            done.append(tag)
+        if random.random() < 0.4:
+            x, tag = codec(x, random.choice(["aac", "mp3", "opus_voip", "amrwb"]))
+            done.append(tag or "codec_failed")
+        if random.random() < 0.3:  # (11-29, you on clip 33: real files have it ALL at once -- room, noise AND a cut top end)
+            x, tag = band_limit(x)
+            done.append(tag)
+        return x, done
+    if scen == "band_limited":
+        x, tag = band_limit(x)
+        return x, done + [tag]
+    if scen == "band_limited_noisy":
+        if random.random() < 0.6:
+            x = convolve(x, bank.room((0.12, 0.5), (0.2, 1.0)))
+        x, tag = ambience(x, bank, random.choice(["D", "O", "P"]), random.uniform(15, 40), others, 0.02, 0.02)
+        x, tag2 = band_limit(x)
+        return x, done + [tag, tag2]
     if scen == "quiet_room":  # a phone / laptop mic in a quiet room: small room, the mic's colour, steady low background
         x = convolve(x, bank.room((0.15, 0.6), (0.3, 1.5)))
         x = _mic(x)

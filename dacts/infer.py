@@ -158,6 +158,9 @@ class Synthesizer:
         if getattr(cfg, "lora_rank", 0) > 0:  # (11-17) a LoRA fine-tune: base weights + adapters, folded together
             from . import lora as LORA
             LORA.add(model, cfg.lora_rank, cfg.lora_alpha, LORA.top_blocks(model, getattr(cfg, "lora_top_blocks", 0)))
+        if any(k.startswith(("decoder.partner_x.", "dialogue_tok.")) for k in ck["model"]):  # (12-02) Grey Dialogue's
+            from . import dialogue as DLG  # parts (inert on single takes): built so the strict load below still holds
+            DLG.attach(model, turn_timing=any(k.startswith("dialogue_rm.") for k in ck["model"]))
         model.load_state_dict(ck["ema" if use_ema and "ema" in ck else "model"])
         if getattr(cfg, "lora_rank", 0) > 0:
             LORA.merge(model)
@@ -735,7 +738,7 @@ class Synthesizer:
         else:
             kw.pop("ref_seg", None)
         if prompt is not None:  # prompted cloning: the prompt's text goes first, the new line continues it
-            if len(texts) != 1:
+            if len(texts) != 1 and (len(set(texts)) != 1 or prompt.get("one_sentence")):  # (12-01: or N takes of one line)
                 raise ValueError("prompted cloning takes one text at a time")
             parts = prompt.get("parts") or [{"latents": prompt["latents"], "text": prompt["text"], "lang": prompt.get("lang"),
                                              "labels": prompt.get("labels") or {}}]
@@ -752,7 +755,7 @@ class Synthesizer:
                 else:
                     ids[0] = pids + ids[0]
             else:
-                ids[0] = pids + ids[0]
+                ids = [pids + i for i in ids]
             clab = None
             if getattr(self.model.decoder, "clab_in", None) is not None and any(q.get("labels") for q in parts):
                 from .model import PROMPT_LABELS
@@ -871,6 +874,189 @@ class Synthesizer:
         out = [a[: int(int(n) * spf)].float().cpu().numpy() for a, n in zip(audio, y_len)]
         if mastering:
             # no volume label: the model picks a level; master it like a typical voice
+            rel = (volume_to_rel_db(0.05 if whispering else (volume if volume is not None else self.volume_normal),
+                                    self.volume_map) if self.volume_map else None)
+            out = [master(w, loudness_db, dynamics, rel, self.data_level_db) for w in out]
+        return out
+
+    # what render_rows passes on to DacTTS.synthesize_rows; any other model keyword is a single-request feature
+    ROWS_MODEL_KW = {"length_scale", "steps", "guidance", "temperature", "dur_temperature", "sway", "solver", "cfg_until",
+                     "cfg_from", "label_guidance", "whisper_guidance", "band_guidance", "lang_guidance", "prompt_guidance",
+                     "prompt_guidance_until", "prompt_guidance_from", "anti_voice", "apg", "schedule", "short_fix",
+                     "np_drop_pe", "guid_w"}
+
+    @torch.no_grad()
+    def render_rows(self, rows, style=0.5, volume="typical", speed=0.5, lang="auto", mastering=True, mood=None,
+                    dominance=None, whisper=None, clean=1.0, band=1.0, spk_guidance="auto", prompt_timing=1.0,
+                    loudness_db=-20.0, fast_codec=False, dynamics=0.4, lang_fix="off",
+                    keep_prompt_across_languages=False, **kw):
+        """(12-01, multi-request batching) Several DIFFERENT requests in one batched model call (the website gathers
+        visitors' takes for ~0.1 s). Each row: {"text", "speaker" (name / id / None), "prompt" (make_prompt dict or None),
+        "lang" (default: `lang`), "prev_text", "dlv" (T, D) latents, "ref_seg" (T, D) latents, "seconds" (a length for the
+        line), "post_length" (x the line's natural length after prompt pacing: the site's Length on a clone)}; every other
+        setting is shared by the rows (the caller groups requests by them). Per row the same preparation as __call__
+        (language detection, the prompt dropped across languages / for whispers, speaker guidance "auto", the language
+        leak fix), then DacTTS.synthesize_rows, then each take decoded and mastered on its own. __call__ is untouched.
+        Returns one float32 numpy array (44.1 kHz) per row."""
+        bad = set(kw) - self.ROWS_MODEL_KW
+        if bad:
+            raise ValueError(f"render_rows can't do {sorted(bad)}: use __call__")
+        if band is not None and float(band) >= 0.99:
+            kw.setdefault("band_guidance", 2.0)
+        if whisper is not None and whisper >= 0.5:
+            clean = None
+            kw.setdefault("whisper_guidance", 2.0)
+        nl = T.langs_of(getattr(self.model.cfg, "n_langs", 8))
+        nv = self.model.encoder.emb.weight.shape[0]
+        vocab = self.model.encoder.emb.num_embeddings
+        inv = {v: k for k, v in self.speakers.items()}
+        sl = getattr(self, "speaker_langs", {}) or {}
+        gq = getattr(self.model.global_cond, "lang_Q", None)
+        if getattr(self.model.global_cond, "lang_mean", None) is not None and gq is not None and bool(gq.abs().sum() > 0):
+            lang_fix = "off"
+        pause_ids = {T._VOCAB[c] for c in " .,!?-:;\"()¿¡…、。" if c in T._VOCAB}
+        _END = tuple(".!?…。！？」』)\"'”")
+        ids, texts, langs, prevs, spks, sgs, fixes, prompts, plabs = [], [], [], [], [], [], [], [], []
+        lang_given = None
+        for r in rows:
+            speaker = r.get("speaker")
+            spk_name = speaker if isinstance(speaker, str) else inv.get(speaker)
+            if isinstance(speaker, str):
+                speaker = self.speakers[speaker] if speaker in self.speakers else int(speaker)
+            prompt = r.get("prompt")
+            text = str(r["text"])
+            if "]:" in text:
+                raise ValueError("emphasis marks: use __call__")
+            lg_req = r.get("lang", lang)
+            if lang_given is None:
+                lang_given = lg_req is not None
+            elif lang_given != (lg_req is not None):
+                raise ValueError("rows must all give a language or all leave it out")
+            pref = (sl.get(spk_name) if spk_name else None) or (prompt.get("lang") if isinstance(prompt, dict) else None) or "en"
+            l = T.detect_lang(text, nl, prefer=pref) if lg_req in ("auto", None) else lg_req
+            plang = None if prompt is None else (prompt.get("lang") or T.detect_lang(prompt["text"], nl))
+            if prompt is not None and not keep_prompt_across_languages and plang != l:
+                prompt = None
+            text = text if text.rstrip().endswith(_END) else text.rstrip() + ("。" if l == "ja" else ".")
+            knows = getattr(self.model, "prompt_lab", None) is not None and bool((prompt or {}).get("labels"))
+            if prompt is not None and whisper is not None and whisper >= 0.5 and not knows and not prompt.get("whispered"):
+                prompt = None
+            if prompt is not None and (prompt.get("parts") or prompt.get("one_sentence") or prompt.get("frame_labels") is not None):
+                raise ValueError("multi-clip / editing prompts: use __call__")
+            sg = spk_guidance
+            if sg == "auto":
+                if spk_name in sl or not sl:
+                    own = sl.get(spk_name) or native_lang(spk_name)
+                else:  # (a zero-shot voice counts as English, as in __call__)
+                    own = "en"
+                sg = 3.0 if spk_name is not None and own is not None and l != own else 1.0
+            fix = None
+            if lang_fix in ("erase", "steer") and spk_name is not None and speaker is not None:
+                own_v = sl.get(spk_name) or (native_lang(spk_name) if (spk_name in sl or not sl) else (plang or "en"))
+                fix = self._voice_lang_fix(speaker, own_v, [l], lang_fix)
+            T.mixed_script(True)
+            try:
+                enc = T.encode_marked(text, self.model.cfg.add_blank, l)
+            finally:
+                T.mixed_script(False)
+            row_ids = T.fit_vocab(enc[0], nv)
+            entry = None
+            prev = r.get("prev_text")
+            if prompt is not None:
+                pids = T.fit_vocab(T.encode(prompt["text"], self.model.cfg.add_blank,
+                                            prompt.get("lang") or T.detect_lang(prompt["text"], nl)), nv)
+                row_ids = pids + row_ids
+                entry = {"latents": prompt["latents"], "n_tok": len(pids), "timing": float(prompt_timing),
+                         "pause": torch.tensor([i in pause_ids for i in row_ids])}
+                if prev is None:
+                    prev = prompt["text"]
+            ids.append([i if i < vocab else T.BLANK for i in row_ids])
+            texts.append(T.strip_marks(text))
+            langs.append(l)
+            prevs.append(prev)
+            spks.append(speaker)
+            sgs.append(float(sg))
+            fixes.append(fix)
+            prompts.append(entry)
+            plabs.append((prompt or {}).get("labels") or {} if prompt is not None else {})
+        B = len(ids)
+        dev = self.device
+        if any(s is None for s in spks) and not all(s is None for s in spks):
+            raise ValueError("rows must all have a voice or all have none")
+        x_len = torch.tensor([len(i) for i in ids], device=dev)
+        tokens = torch.zeros(B, int(x_len.max()), dtype=torch.long, device=dev)
+        for i, seq in enumerate(ids):
+            tokens[i, : len(seq)] = torch.tensor(seq)
+        spk = (torch.tensor([int(s) for s in spks], device=dev)
+               if self.model.cfg.n_speakers > 1 and spks[0] is not None else None)
+        sty = torch.full((B,), float(style), device=dev) if self.model.cfg.use_style and style is not None else None
+        volume = self.volume_normal if volume == "typical" else volume
+        whispering = (whisper is not None and whisper >= 0.5 and getattr(self.model.cfg, "use_whisper", False))
+        if whispering:
+            volume = None
+        vol = (torch.full((B,), float(volume), device=dev)
+               if getattr(self.model.cfg, "use_volume", False) and volume is not None else None)
+        spd = (torch.full((B,), float(speed), device=dev)
+               if getattr(self.model.cfg, "use_speed", False) and speed is not None else None)
+        spp = (KVAE_HOP * SAMPLE_RATE / KVAE_SR if self.kvae else HOP) * self.model.cfg.patch  # samples per patch
+        target = [None if r.get("seconds") in (None, "") else max(1, round(float(r["seconds"]) * SAMPLE_RATE / spp))
+                  for r in rows]
+        post = [None if r.get("post_length") in (None, "", 1.0) else float(r["post_length"]) for r in rows]
+        mk = dict(kw)
+        if any(p_ is not None for p_ in prompts):
+            if getattr(self.model.encoder, "pctx", None) is not None:
+                if getattr(self, "_contour", None) is None:
+                    from .contour import load_contour
+                    self._contour = load_contour(self.model.cfg.contour_path, dev)
+                mk["contour_net"] = self._contour
+            if getattr(self.model, "prompt_lab", None) is not None:
+                from .model import PROMPT_LABELS
+                pl = {}
+                for k in PROMPT_LABELS:
+                    vals = [float(q[k]) if q.get(k) is not None else float("nan") for q in plabs]
+                    if any(v == v for v in vals):
+                        pl[k] = torch.tensor(vals, device=dev)
+                mk["prompt_labels"] = pl
+        if any(r.get("dlv") is not None for r in rows) and getattr(self.model, "dlv_enc", None) is not None:
+            mk["dlv"] = [None if r.get("dlv") is None else (r["dlv"][0] if r["dlv"].dim() == 3 else r["dlv"]) for r in rows]
+        if any(r.get("ref_seg") is not None for r in rows) and getattr(self.model, "ref_enc", None) is not None:
+            mk["ref_seg"] = [None if r.get("ref_seg") is None else (r["ref_seg"][0] if r["ref_seg"].dim() == 3 else r["ref_seg"])
+                             for r in rows]
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=str(dev).startswith("cuda")):
+            lng = (torch.tensor([self._lang_id(l) for l in langs], device=dev)
+                   if getattr(self.model.cfg, "use_lang", False) and lang_given else None)
+            lab = {}
+            for k, v in (("mood", mood), ("dominance", dominance), ("whisper", whisper), ("clean", clean), ("band", band)):
+                if v is not None and getattr(self.model.cfg, f"use_{k}", False):
+                    lab[k] = torch.full((B,), float(v), device=dev)
+            if lab:
+                mk["labels"] = lab
+            if self.text_lm is not None:
+                with torch.autocast("cuda", enabled=False):
+                    mk["lm"] = self.text_lm(texts, prevs)
+            fix = None
+            if any(f is not None for f in fixes):
+                W = self.model.global_cond.spk.weight
+                fix = torch.cat([f if f is not None else torch.zeros(1, W.shape[1], dtype=W.dtype, device=W.device)
+                                 for f in fixes]).to(W.dtype)
+            self.model.global_cond.spk_fix = fix
+            try:
+                z, y_len = self.model.synthesize_rows(tokens, x_len, prompts=prompts, spk=spk, style=sty, volume=vol,
+                                                      speed=spd, lang=lng, spk_guidance=torch.tensor(sgs),
+                                                      target_len=target, post_length=post, **mk)
+            finally:
+                self.model.global_cond.spk_fix = None
+        spf = KVAE_HOP * SAMPLE_RATE / KVAE_SR if self.kvae else HOP  # output samples per latent frame
+        out = []
+        for b in range(B):  # each take decoded on its own (exactly its frames, as a single take is)
+            zb = z[b:b + 1, : int(y_len[b])]
+            if fast_codec and self.kvae and FAST_CODEC.exists():
+                a = fast_decoder(zb.device)(self.latent.denormalize(zb.float()).transpose(1, 2))
+            else:
+                dec = kvae_to_audio if self.kvae else latents_to_audio
+                a = dec(self.dac, self.latent.denormalize(zb.float()))
+            out.append(a[0][: int(int(y_len[b]) * spf)].float().cpu().numpy())
+        if mastering:
             rel = (volume_to_rel_db(0.05 if whispering else (volume if volume is not None else self.volume_normal),
                                     self.volume_map) if self.volume_map else None)
             out = [master(w, loudness_db, dynamics, rel, self.data_level_db) for w in out]

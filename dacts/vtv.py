@@ -314,7 +314,8 @@ class ContentFeatures(nn.Module):
         return self.from_audio(wav, self.codec_sr, n_frames, shift_st)
 
     @torch.no_grad()
-    def batch(self, codes, y_len, rows: int, shift: float, min_frames: int = 100, exact=None, force=None, force_exact=None):
+    def batch(self, codes, y_len, rows: int, shift: float, min_frames: int = 100, exact=None, force=None, force_exact=None,
+              never=None):
         """codes (B, T, 64) raw latents (as the loader gives them), y_len (B,) frames -> (content (B, T, 768) bf16,
         rows (B,) bool) or None.
         Up to `rows` random rows of >= min_frames (2 s); each gets its own random shift in [-shift, shift] semitones.
@@ -323,11 +324,14 @@ class ContentFeatures(nn.Module):
         ContourNet's, as at inference); then returns (content, rows, exact (B,) bool, pitch (B, T/patch) semitones,
         voiced (B, T/patch)).
         force: (B,) CPU bool, rows that are always picked (cfg.vtv_only_prefix: singing), on top of `rows`; their
-        exact-pitch probability is force_exact (None: as the others)."""
+        exact-pitch probability is force_exact (None: as the others).
+        never: (B,) CPU bool, rows that are never picked (12-04: teacher takes, whose lesson is the reference)."""
         B, T, _ = codes.shape
         dev = codes.device
         y_len = y_len.cpu()  # (pass the loader's CPU copy: reading the GPU one waited for the last step's optimizer)
         long_ = y_len >= min_frames
+        if never is not None:
+            long_ = long_ & ~never.cpu().bool()
         forced = (long_ & force).nonzero().flatten().tolist() if force is not None else []
         ok = (long_ & ~force if force is not None else long_).nonzero().flatten().tolist()
         if not ok and not forced:

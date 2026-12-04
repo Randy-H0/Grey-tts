@@ -50,16 +50,18 @@ def watermark(wav, sr: int = 44100):
 
 
 def ai_wav(wav, sr: int = 44100) -> bytes:
-    """WAV bytes: 16-bit mono, labelled as AI-generated inside the file and watermarked in the sound."""
+    """WAV bytes: 16-bit mono (or (S, 2) stereo: Grey Dialogue's mix), labelled as AI-generated inside the file and
+    watermarked in the sound (each channel)."""
     import soundfile as sf
     buf = io.BytesIO()
-    with sf.SoundFile(buf, "w", samplerate=sr, channels=1, format="WAV", subtype="PCM_16") as f:
+    ch = 2 if np.ndim(wav) == 2 else 1
+    with sf.SoundFile(buf, "w", samplerate=sr, channels=ch, format="WAV", subtype="PCM_16") as f:
         f.title = "AI-generated speech"
         f.artist = "Grey (AI voice, not a real recording)"
         f.software = "Grey text-to-speech, thisvoiceisai.com"
         f.comment = COMMENT
         f.date = time.strftime("%Y-%m-%d")
-        f.write(watermark(wav, sr))
+        f.write(watermark(wav, sr) if ch == 1 else np.stack([watermark(np.ascontiguousarray(wav[:, c]), sr) for c in range(2)], 1))
     return buf.getvalue()
 
 

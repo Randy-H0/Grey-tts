@@ -1,7 +1,7 @@
 """Downloads Grey models from thisvoiceisai.com into models/: resumes an interrupted download, checks each file's
 SHA-256 before it's used. The list (with what each model can do): https://thisvoiceisai.com/studio-models/catalog.json
 
-    python download_model.py v16plus        python download_model.py --list
+    python download_model.py v18-5        python download_model.py --list
 """
 import hashlib
 import json
@@ -51,7 +51,7 @@ def fetch(f):
     part.replace(dst)
 
 
-def main(name="v16plus", list_only=False):
+def main(name="v18-5", list_only=False):
     models = catalog()
     if list_only:
         for m in [x for x in models if not x.get("hidden")]:
@@ -77,4 +77,4 @@ def main(name="v16plus", list_only=False):
 
 if __name__ == "__main__":
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    main(args[0] if args else "v16plus", "--list" in sys.argv)
+    main(args[0] if args else "v18-5", "--list" in sys.argv)

@@ -54,20 +54,21 @@ class CodesDataset(Dataset):
         if self.dlv or self.vre:
             self.dlv_pool = {}
             for it in self.items:  # (not whispered clips: a whisper would leak into "how this voice sounds")
-                if not (it.get("whisper") or 0) >= 0.5:
+                # (2026-11-30) teacher takes (ids "enh_...", data/kvae_enh18) are Grey's own audio: never a reference
+                if not (it.get("whisper") or 0) >= 0.5 and not str(it["id"]).startswith("enh_"):
                     self.dlv_pool.setdefault(it.get("spk_name"), []).append((str(it.get("root", self.root)), it["id"]))
         # cross-clip prompts: OTHER clips of the same speaker, preferably the same session / delivery
         self.cross = getattr(cfg, "cross_prob", 0) > 0
         if self.cross:
             self.x_by_tag, self.x_by_spk = {}, {}
             for k, it in enumerate(self.items):
-                if (it.get("whisper") or 0) >= 0.5:
-                    continue  # whispers are never the prompt: "here is the normal voice, now whisper" (whisper rows)
+                if (it.get("whisper") or 0) >= 0.5 or str(it["id"]).startswith("enh_"):
+                    continue  # whispers are never the prompt: "here is the normal voice, now whisper" (whisper rows); nor teacher takes
                 self.x_by_tag.setdefault((it.get("spk_name"), style_tag(it)), []).append(k)
                 self.x_by_spk.setdefault(it.get("spk_name"), []).append(k)
             self.x_wh = {}  # whispered clips per speaker: whispered prompts (cfg.cross_whisper_prob / _any)
             for k, it in enumerate(self.items):
-                if (it.get("whisper") or 0) >= 0.5:
+                if (it.get("whisper") or 0) >= 0.5 and not str(it["id"]).startswith("enh_"):
                     self.x_wh.setdefault(it.get("spk_name"), []).append(k)
         # notes per sung clip (cfg.use_notes, data/singing/build_note_store.py): per decoder frame [pitch, sung, onset, known]
         self.use_notes = bool(getattr(cfg, "use_notes", False))
@@ -97,7 +98,7 @@ class CodesDataset(Dataset):
                     for r, uid in enumerate(json.loads(f.read_text(encoding="utf-8"))):
                         self.zs_row[uid] = (root, r)
             for it in self.items:
-                if it["id"] in self.zs_row and it.get("spk_name") not in hold and not (it.get("whisper") or 0) >= 0.5:
+                if it["id"] in self.zs_row and it.get("spk_name") not in hold and not (it.get("whisper") or 0) >= 0.5 and not str(it["id"]).startswith("enh_"):
                     self.zs_by_spk.setdefault(it.get("spk_name"), []).append(self.zs_row[it["id"]])
 
     def __len__(self):
@@ -267,13 +268,18 @@ class CodesDataset(Dataset):
             i, plan = i
         it = self.items[i]
         root = Path(it.get("root", self.root))
+        # (12-04 v18enh2, Solver notes_solver/VOICE_MATCH_NOW.md) a teacher take (Grey's own Enhanced audio): its
+        # target as made (no damaged / low-passed / upsampled copy, words never hidden) and every reference input --
+        # prompt (the plan), reference segment, delivery reference, x-vector -- is the ONE clip it was cloned from
+        tch = str(it["id"]).startswith("enh_")
+        ref_o = self.items[plan[0][0]] if tch and planned and plan is not None and len(plan[0]) == 1 else None
         if self.kvae:  # continuous latents (T, 64)
             z = self._read(root, "latents", it["id"])
             codes = z[: it["patches"] * self.cfg.patch].astype(np.float32).T
         else:
             codes = np.load(root / "codes" / f"{it['id']}.npy")[: self.cfg.n_q, : it["patches"] * self.cfg.patch]
         dirty = False  # target = this clip's damaged copy, labelled dirty (cfg.dirty_target_prob)
-        if self.kvae and getattr(self.cfg, "dirty_target_prob", 0) > 0 and random.random() < self.cfg.dirty_target_prob:
+        if self.kvae and not tch and getattr(self.cfg, "dirty_target_prob", 0) > 0 and random.random() < self.cfg.dirty_target_prob:
             zd = self._read(root, "latents_corrupt", it["id"])
             if zd is not None and len(zd) >= codes.shape[1]:
                 codes = np.asarray(zd[: codes.shape[1]], dtype=np.float32).T
@@ -281,7 +287,7 @@ class CodesDataset(Dataset):
         lp_band = None  # target = a low-passed copy of this full-band clip, labelled band-limited (cfg.lowpass_prob)
         # only copies of clips MEASURED full band: a copy of an already-muffled clip sounds the same as its
         # original and teaches nothing about bandwidth
-        if self.kvae and not dirty and getattr(self.cfg, "lowpass_prob", 0) > 0 and (it.get("band") or 0) >= 0.95 \
+        if self.kvae and not dirty and not tch and getattr(self.cfg, "lowpass_prob", 0) > 0 and (it.get("band") or 0) >= 0.95 \
                 and random.random() < self.cfg.lowpass_prob:
             zl = self._read(root, "latents_lowpass", it["id"])
             if zl is not None and len(zl) >= codes.shape[1]:
@@ -290,7 +296,7 @@ class CodesDataset(Dataset):
                 lp_band = float(np.clip(((loc[2] if len(loc) > 2 else 12.0) - 11.0) / 9.0, 0.0, 1.0))
         up_band = None  # target = an AudioSR-upsampled 48 kHz copy of this band-limited clip (cfg.upsampled_prob)
         up_clean = None  # ... or a Preen-cleaned + Plume copy (tools/latent_upscale_set.py --preen): its own clean label
-        if self.kvae and not dirty and lp_band is None and getattr(self.cfg, "upsampled_prob", 0) > 0 \
+        if self.kvae and not dirty and not tch and lp_band is None and getattr(self.cfg, "upsampled_prob", 0) > 0 \
                 and random.random() < self.cfg.upsampled_prob:
             zu = self._read(root, "latents_upsampled", it["id"])
             if zu is not None and len(zu) >= 50:
@@ -303,7 +309,7 @@ class CodesDataset(Dataset):
             prev_text = it["prev_text"]
         tokens, known_len = list(it["tokens"]), 0
         notext = bool(it.get("notext"))
-        if not notext and getattr(self.cfg, "text_hide", 0) > 0 and random.random() < self.cfg.text_hide:
+        if not notext and not tch and getattr(self.cfg, "text_hide", 0) > 0 and random.random() < self.cfg.text_hide:
             # owner 2026-10-17: speech from "blankness" -- hide the words of some ordinary clips (one BLANK token,
             # no text losses, see DacTTS.forward), so the model can talk with no text given (voice + labels only)
             tokens, notext, prev_text = [T.BLANK], True, None
@@ -418,7 +424,11 @@ class CodesDataset(Dataset):
         ref = None
         if self.zs:
             ref = np.full(self.cfg.zs_in, np.nan, np.float32)
-            others = self._zs_others(it)
+            others = self._zs_others(it) if ref_o is None else []
+            own = self.zs_row.get(ref_o["id"]) if ref_o is not None else None
+            if own is not None:  # (12-04) teacher take: the reference clip's own x-vector, as served (none if it has none)
+                v = np.asarray(self._spkemb(own[0])[own[1]], np.float32)
+                ref = v / max(float(np.linalg.norm(v)), 1e-6)
             if others:
                 k = random.randint(1, min(self.cfg.zs_max_refs, len(others)))
                 vs = [self._spkemb(r)[i] for r, i in random.sample(others, k)]
@@ -430,7 +440,11 @@ class CodesDataset(Dataset):
                     ref = ref / max(float(np.linalg.norm(ref)), 1e-6)
         dlv = None
         ref_pool = self._ref_pool(it) if self.dlv or self.vre else []  # (one pool for both: the same list twice)
-        if self.dlv:
+        if self.dlv and ref_o is not None:  # (12-04) teacher take: the whole reference clip, up to 8 s
+            z = self._read(Path(ref_o.get("root", self.root)), "latents", ref_o["id"])
+            if z is not None and len(z) >= 50:
+                dlv = np.asarray(z[:400], dtype=np.float32)
+        elif self.dlv:
             pool = ref_pool
             if pool:
                 r_root, r_id = random.choice(pool)
@@ -440,7 +454,11 @@ class CodesDataset(Dataset):
                     s = random.randint(0, len(z) - n)
                     dlv = np.asarray(z[s:s + n], dtype=np.float32)
         vre = None
-        if self.vre:  # voice reference: 1-4 OTHER clips of the same speaker, concatenated (3-20 s of their latents)
+        if self.vre and ref_o is not None:  # (12-04) teacher take: the whole reference clip
+            z = self._read(Path(ref_o.get("root", self.root)), "latents", ref_o["id"])
+            if z is not None and len(z) >= 100:
+                vre = np.asarray(z[: int(self.cfg.vre_max_sec * 50)], dtype=np.float32)
+        elif self.vre:  # voice reference: 1-4 OTHER clips of the same speaker, concatenated (3-20 s of their latents)
             pool = ref_pool
             want = random.randint(150, int(self.cfg.vre_max_sec * 50))
             parts, got = [], 0
@@ -454,6 +472,13 @@ class CodesDataset(Dataset):
                     break
             if got >= 100:
                 vre = np.concatenate(parts)
+        if tch and getattr(self, "_enh_shown", 0) < 5:  # (12-04 first-batch check, Solver: all four the take's enh_ref)
+            self._enh_shown = getattr(self, "_enh_shown", 0) + 1
+            print(f"ENH_ROW {it['id']} prompt={ref_o['id'] if ref_o is not None else None} prompt_frames={known_len} "
+                  f"ref_seg={'ref' if (vre is not None and ref_o is not None) else vre is not None} "
+                  f"dlv={'ref' if (dlv is not None and ref_o is not None) else dlv is not None} "
+                  f"xvec={'ref' if (ref_o is not None and self.zs and np.isfinite(ref).all()) else 'none'} "
+                  f"clean={it.get('clean')} band={it.get('band')} notext={notext}", flush=True)
         lm_tok = None
         if getattr(self.cfg, "lm_name", ""):  # tokenized here (worker) instead of in the training loop
             if getattr(self, "_tok", None) is None:
@@ -480,7 +505,7 @@ class CodesDataset(Dataset):
         return (tokens, codes, it.get("speaker", 0), nan if it.get("style", 0.5) is None else it.get("style", 0.5), nan if vol is None else vol,
                 it.get("speed", 0.5), T.LANGS.get(it.get("lang", "en"), 0), "" if notext else it["text"], prev_text,
                 {**{k: it.get(k) for k in ("mood", "dominance", "whisper", "sing", "bpm", "bpb", "key", "genre")},
-                 "clean": clean, "band": band, "_alt": 1.0 if (dirty or lp_band is not None) else 2.0 if up_band is not None else 0.0},  # 1 damaged / low-passed, 2 upsampled
+                 "clean": clean, "band": band, "_alt": 3.0 if tch else 1.0 if (dirty or lp_band is not None) else 2.0 if up_band is not None else 0.0},  # 1 damaged / low-passed, 2 upsampled
                 repa, ref, lm_tok, dlv, zc, known_len, vre, notext,  # band: full-band unless the manifest says otherwise
                 self._note_features(segs) if self.use_notes else None,
                 self._prompt_labels(used) if used and getattr(self.cfg, "use_prompt_labels", False) else None,
@@ -508,7 +533,7 @@ def collate(batch):
            "labels": {k: torch.tensor([float("nan") if b_[9].get(k) is None else b_[9][k] for b_ in batch])
                       for k in ("mood", "dominance", "whisper", "clean", "band")}}
     # (11-14) rows whose TARGET is a damaged / low-passed / upsampled copy (the prompt is the original): kept out of the critic
-    ctx["alt_tgt"] = torch.tensor([float(b_[9].get("_alt", 0.0)) for b_ in batch])  # 0 original, 1 damaged / low-passed, 2 upsampled
+    ctx["alt_tgt"] = torch.tensor([float(b_[9].get("_alt", 0.0)) for b_ in batch])  # 0 original, 1 damaged / low-passed, 2 upsampled, 3 teacher take (12-04)
     # singing labels (dacts/music.py; manifest values already 0..1): only when the batch has any; missing = NaN = dropped
     for k in ("sing", "bpm", "bpb", "key"):
         if any(b_[9].get(k) is not None for b_ in batch):

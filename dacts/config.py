@@ -135,6 +135,7 @@ class Config:
     # ~5.85 = 0.64; you: "keep 2/3rd of voice to voice"), so a bigger batch keeps the share; 0 = the fixed vtv_rows count
     lap_resume: bool = False  # (11-24 v18, you: "a full lap of the entire dataset") a seeded batch plan per lap; a restart
     # rebuilds the same plan and skips the batches already taken (runs/<out>/lap.json); False = a new random plan per start
+    lr_floor: float = 0.1  # (12-04 v18enh2) the plain cosine ends at this share of lr (was fixed 0.1)
     lr_hold_frac: float = 0.0  # (11-24 v18) > 0: after a warm restart's warmup the peak is HELD, and the cosine to 0.1x
     # runs only over this last share of the steps to max_steps (0 = the old cosine over all of them)
     critic_pool: bool = False
@@ -146,6 +147,23 @@ class Config:
     critic_group: int = 1       # rows fingerprinted per call (2026-11-07): 1 = one at a time (least memory), 4 = all at once
     critic_bf16: bool = False   # (2026-11-09) critic decode + fingerprint in bf16 (faster; gradients ~5% different in direction)
     critic_steps: int = 4       # Euler steps of the rollout (sway-scheduled, as the site samples)
+    # (12-01, you: "make 8 steps with guidance, a lot more realistic for the model") guided rollout, as the site clones:
+    # text guidance (no text / no prompt / no reference pass) from critic_cfg_from on, prompt guidance (no prompt / no
+    # reference pass); those extra passes run without gradient, the conditional pass carries it. 1.0 = off (old rollout)
+    critic_guidance: float = 1.0
+    critic_pg: float = 1.0
+    critic_cfg_from: float = 0.0
+    critic_cfg_until: float = 1.0  # (Solver 12-01) text guidance only while cfg_from <= t < cfg_until (the site: 0.1 .. 0.7)
+    # Grey Dialogue (12-02, you: "inject that conversational data in there"; dacts/dialogue.py): every Nth step trains
+    # on Seamless conversations (both talkers as paired rows + partner look-ups) instead of the loader's batch; 0 = off
+    dialogue_every: int = 0
+    dialogue_groups: int = 1  # conversations per dialogue step (2 rows each, windows up to 20 s)
+    dialogue_dir: str = "data/dialogue"
+    # (12-02, you: "make swiftrm handle that") Swift-RM also learns the turn timing on conversation steps: DialogueRM
+    # (dacts/dialogue_rm.py) over both talkers' tokens in spoken order + one onset per turn; its loss replaces the
+    # (zeroed) Swift-RM loss of those steps. New params "dialogue_rm." (add to new_params when switching it on).
+    dialogue_timing: bool = False
+    dialogue_onset_weight: float = 0.005
     critic_win: int = 300       # window of a row the rollout runs on (decoder steps): prompt end + start of the take
     critic_fast: bool = False   # compiled decoder, no checkpointing (more memory, no recomputation)
     critic_compile: str = ""    # "" eager | "default" (compiled rollout step + KVAE decode) | "graphs" (+ CUDA graphs): same maths
@@ -163,6 +181,11 @@ class Config:
     critic_sv_weight: float = 1.0       # inside the voice term: w1 * (1 - cos sv) + w2 * (1 - cos sv2)  (Solver: 0.7 / 0.35)
     critic_sv2_weight: float = 0.0
     critic_contrast_bank: int = 256     # earlier prompts kept as negatives (more = harder look-alikes; Solver 11-14: 1024)
+    enh_target_prob: float = 0.0      # (2026-11-30, you: "Let's do 1") share of rows whose target is the clip's Enhanced teacher take
+    #   (<dataset>/shards/latents_enh.npy, tools/enh_teacher.py) when one exists: distils Enhance voice into one pass
+    critic_top_weight: float = 0.0     # (2026-11-30, you: "continue with your idea") top-band audio judge in the critic (dacts/top_judge.py):
+    #   Grey's own take vs the real recording's same frames above 4 kHz, LSGAN + over-brightening guard; 0 = off (grouped path)
+    critic_top_warm: int = 200          # critic calls the judge learns alone first (it is not in the checkpoint: re-learns after a restart)
     critic_zs: bool = False     # critic only on zero-shot rows (cross prompt + no learned table vector): what the site does;
                                 # v14xl-vtv 0-85k judged any prompted row and its own metric rose 0.75->0.79 while the
                                 # outside verifier (Seed-TTS) stayed flat (2026-10-31)

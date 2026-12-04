@@ -12,6 +12,7 @@ Voices, per talker (a dict):
                                             it, known audio hidden from the partners, cut off afterwards)
     generate(syn, [("A", "Hi!"), ("B", "Hey.")], {"A": {...}, "B": {...}}, pace="snappy") -> dict"""
 import math
+import threading
 import time
 import types
 
@@ -189,6 +190,8 @@ def generate(syn, script, voices, pace="snappy", seed=1, steps=8, guidance=3.0, 
             return r
 
         model.synthesize = grab_al
+        from . import model as M_
+        hook, M_.PASS_HOOK = M_.PASS_HOOK, None  # (the lead-in alignment isn't one of the conversation's passes)
         try:
             with torch.no_grad():
                 for w, (lat_, txt, lg) in prompts.items():
@@ -198,6 +201,7 @@ def generate(syn, script, voices, pace="snappy", seed=1, steps=8, guidance=3.0, 
                         continue  # (no clean alignment: this voice goes without its lead-in)
                     lead[w] = (cap["tok"], cap["dur"], lat_)
         finally:
+            M_.PASS_HOOK = hook
             model.synthesize = orig
         if lead:
             Pl = max(len(v[2]) for v in lead.values()) + 2
@@ -268,6 +272,10 @@ def generate(syn, script, voices, pace="snappy", seed=1, steps=8, guidance=3.0, 
             dt = ts[i + 1] - ts[i]
             xm = x + 0.5 * dt * vel(x, ts[i])
             x = x + dt * vel(xm, ts[i] + 0.5 * dt)
+            from . import model as M_  # (12-04 Designer: one loading-bar section per step, like a take's passes)
+            h_ = M_.PASS_HOOK
+            if h_ is not None and getattr(h_, "thread", threading.get_ident()) == threading.get_ident():
+                h_(i + 1, steps)
         res["z"] = torch.where(known[..., None], x1, x)
         return {"fm": x1.sum() * 0}
 

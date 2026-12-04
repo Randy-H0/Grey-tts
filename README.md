@@ -93,14 +93,15 @@ model has never heard from a short clip, read new text, then count word errors a
 
 | Model | Size | EN word errors ↓ | EN voice match ↑ | ZH word errors ↓ | ZH voice match ↑ |
 |---|---|---|---|---|---|
-| **Grey v16+** ⭐ | 489M | 2.16 % | 0.65 | **0.76 %** | 0.73 |
+| **Grey v18.5** ⭐ | 527M | 2.39 % | 0.68 | 1.35 % | **0.78** |
+| **Grey v16+** | 489M | 2.16 % | 0.65 | **0.76 %** | 0.73 |
 | **Grey v16+ · Enhance voice** | 489M | 2.42 % | 0.68 | 1.22 % | 0.76 |
 | **Grey v15+** | 489M | 2.44 % | 0.65 | 0.81 % | 0.74 |
 | **Grey v15+ · Enhance voice** | 489M | 2.49 % | 0.67 | 1.47 % | 0.76 |
 | F5-TTS | 336M | **1.83 %** | 0.65 | 1.56 % | 0.74 |
 | E2 TTS | 333M | 2.19 % | **0.71** | 1.97 % | 0.73 |
 | CosyVoice 2 | 500M | 2.57 % | 0.65 | 1.45 % | 0.75 |
-| MaskGCT | 1.0B | 2.62 % | **0.71** | 2.27 % | **0.77** |
+| MaskGCT | 1.0B | 2.62 % | **0.71** | 2.27 % | 0.77 |
 | Spark-TTS | 500M | 1.98 % | 0.58 | 1.20 % | 0.67 |
 | Llasa-8B | 8B | 2.97 % | 0.57 | 1.59 % | 0.68 |
 | FireRedTTS | 580M | 3.82 % | 0.46 | 1.51 % | 0.64 |
@@ -110,10 +111,9 @@ model has never heard from a short clip, read new text, then count word errors a
 Grey is measured with the official scorers on 408 clips of test-en and 200 of test-zh (the same clips for every Grey
 version). The other numbers come from each model's own paper on the full sets. "Enhance voice" is a second pass that
 re-clones from the first take (in Grey Studio and on the website). v16+ was also checked on Ukrainian: voice match 0.59,
-word errors 14.5 % (real recordings: 0.68 and 12.6 %).
-
-Newer models were measured on our own 136-clip English set, cloning the way the website does (prompt guidance, a
-reference segment, 16 steps): voice match 0.655 for v18 and **0.683 for v18.5**, word errors 2.1 %.
+word errors 14.5 % (real recordings: 0.68 and 12.6 %). v18.5 is measured the way the website clones (prompt
+guidance, the clip also as a reference segment, 16 steps). The older Grey rows use the plain way; on v18 the two ways
+differ by +0.001 in English and +0.016 in Chinese voice match.
 
 ## 🚀 Quick start
 

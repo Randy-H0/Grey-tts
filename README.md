@@ -163,7 +163,9 @@ python grey.py dialogue script.txt --ref-a me.wav --voice-b expresso_ex02 --pace
 The whole conversation is made in one pass: a small turn-taking model plans when each line starts, and every
 talker hears the others while it speaks. `--pace snappy` (default) keeps the
 pauses short, `natural` leaves them as Grey learned them from real conversations. `--stems` also writes each talker
-on their own. In Python: `dacts.dialogue_gen.generate(grey, [("A", "Hi."), ("B", "Hello.")], {"A": {"speaker":
+on their own. Built-in voices bring a short clip of themselves (`configs/dialogue_refs.pt`), as a recording does, so each
+talker stays close to its own voice. In Python, `generate(..., plan_only=True)` returns just the timing, and
+`generate(..., timing=[(start, end), ...])` moves, stretches or squashes each line before the audio is made. In Python: `dacts.dialogue_gen.generate(grey, [("A", "Hi."), ("B", "Hello.")], {"A": {"speaker":
 grey.speakers["expresso_ex01"]}, "B": {"speaker": grey.speakers["expresso_ex02"]}})`.
 
 ### 🐍 In Python

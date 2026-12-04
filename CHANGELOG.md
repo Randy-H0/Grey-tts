@@ -2,6 +2,12 @@
 
 Grey's model versions, newest first. Every model is downloadable: `python grey.py download --list`.
 
+## Dialogue: closer voices and a timeline — December 2026 (code)
+- Each talker's voice is held much closer in conversations: built-in voices bring a clip of themselves as the
+  reference and lead-in, plus an anti-voice push and guidance to the end (voice match 0.50 → 0.65 on 3 voice pairs).
+- `plan_only` and `timing` in `dacts.dialogue_gen.generate`: see the plan, then move, stretch or squash lines; stretching
+  lengthens pauses and vowels, not every sound alike, so no words get lost.
+
 ## v18.5 + Dialogue — December 2026
 - 💬 **Conversations** (`grey.py dialogue`, `dacts.dialogue_gen`): two or three voices talking, made in one pass. A small
   turn-taking model plans when each line starts; every talker hears the others while it speaks.

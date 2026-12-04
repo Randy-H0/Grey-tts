@@ -144,6 +144,8 @@ def cmd_dialogue(a):
     if getattr(s.model, "dialogue_rm", None) is None:
         sys.exit("This model can't make conversations: use Grey v18.5 or newer (python grey.py download v18-5)")
     voices = {}
+    rf = ROOT / "configs" / "dialogue_refs.pt"  # (built-in voices' own clips: tools/make_dialogue_refs.py)
+    refs = torch.load(rf, map_location="cpu", weights_only=True) if rf.exists() else {}
     for w in who:
         ref, vid = getattr(a, f"ref_{w.lower()}"), getattr(a, f"voice_{w.lower()}")
         if ref:  # a recording: its voice + its own words as the lead-in each talker continues from
@@ -156,6 +158,10 @@ def cmd_dialogue(a):
             if vid not in s.speakers:
                 sys.exit(f"No built-in voice {vid!r}: python grey.py voices")
             voices[w] = {"speaker": s.speakers[vid]}
+            r_ = refs.get(vid)  # (a built-in voice's own clip, as a recording brings one: closer voices)
+            if r_ is not None:
+                lat = r_["latents"].float()
+                voices[w].update(ref=lat, prompt=(lat, r_["text"], r_.get("lang") or "en"))
         else:
             sys.exit(f"Pick a voice for talker {w}: --voice-{w.lower()} ID (python grey.py voices) or --ref-{w.lower()} recording.wav")
     r = DG.generate(s, lines, voices, pace=a.pace, seed=1 if a.seed is None else a.seed, steps=a.steps,

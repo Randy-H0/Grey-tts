@@ -291,6 +291,9 @@ def normalize_extra(text: str, lang: str) -> str:
     like = EXTRA_LANGS.get(lang, {}).get("like", "en")
     for a, b in _REPLACE.items():
         text = text.replace(a, b)
+    if whisper_lang(lang) == "pt":  # (12-23) dates, times, money, feminine numbers ... as Portuguese says them
+        from .text_pt import spell
+        text = spell(text, "pt-br" if lang == "pt-br" else "pt-pt")
 
     def num(m):
         for lg in (lang, like, "en"):

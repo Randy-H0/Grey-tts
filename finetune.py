@@ -3,7 +3,7 @@
     python finetune.py my_voice --data data/my_set --base models/v18.6.pt      train; snapshots in runs/my_voice/
     python finetune.py my_voice --list                                         the snapshots, with sample recordings
     python finetune.py my_voice --finish 2000                                  step 2000 -> models/my_voice.pt
-    python grey.py speak "Hello there." --model my_voice --voice anna
+    python grey.py speak "Hello there." --model models/my_voice.pt --voice anna
 
 --data: datasets made by prepare_dataset.py (several are fine: one per language).
 A new language: first  python tools/add_language.py --base models/v18.6.pt --out models/v18.6-pt.pt --code pt --name Portuguese

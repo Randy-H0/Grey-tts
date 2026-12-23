@@ -233,12 +233,16 @@ It finds clips whose text isn't what is said, clips under the wrong speaker, and
 **3. Train.**
 
 ```bash
-python train.py --data data/my_set --out runs/my_run --init models/v18.6.pt lora_rank=16
+python finetune.py my_voice --data data/my_set --base models/v18.6.pt
+python finetune.py my_voice --list             # the snapshots, with sample recordings to listen to
+python finetune.py my_voice --finish 2000      # the one you like -> models/my_voice.pt
+python grey.py speak "Hello there." --model models/my_voice.pt --voice anna
 ```
 
-`train.py` takes any setting of `dacts/config.py` as `key=value` (`--resume` continues a run in `--out`). A LoRA
-fine-tune of a few speakers (`lora_rank=16`, `grad_ckpt=True`) needs about 3 GB of GPU memory at a 3000-frame batch
-(v16+): only the adapters and the new voices' own rows train, the frozen weights sit in bf16, and there's no weight average.
+This is what Grey Studio's Train tab does: settings picked by how much audio you have, and a LoRA by default, so the
+result is a small file that needs the base model next to it (`--full` trains the whole model). `--resume` continues,
+`--set key=value` changes any setting of `dacts/config.py`. For your own training runs, `train.py` takes the same
+settings after `--set`.
 
 <details>
 <summary>📁 <b>What's where</b></summary>
@@ -252,7 +256,7 @@ dacts/            the model package
   data.py, fastdata.py   training data loading
   marking.py        AI label + watermark for every output
   ...               labels (style, emotion, delivery), voice embeddings, LoRA, voice to voice (vtv.py), ...
-train.py          training (and fine-tuning / LoRA: lora_rank=..., only_speakers=...)
+train.py          training;  finetune.py   trains new voices into a model, with the right settings for the amount of audio
 prepare_dataset.py   recordings -> a labelled dataset; runs transcribe.py, preprocess.py, encode_kvae.py, add_labels.py,
                   label_clean_gpu.py, extract_spkemb.py, fix_whisper_labels.py, relabel_band.py, pack_shards.py
 clean_dataset.py  finds and drops bad clips;  verify_band.py   double-checks the bandwidth labels

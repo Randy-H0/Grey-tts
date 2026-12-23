@@ -2,6 +2,12 @@
 
 Grey's model versions, newest first. Every model is downloadable: `python grey.py download --list`.
 
+## Dataset tools and new languages — December 2026 (code)
+- 🧹 **The tools that made Grey's training data**: `prepare_dataset.py` turns a folder of recordings into a labelled dataset
+  in one command; `clean_dataset.py` finds clips with the wrong text, the wrong speaker or too much noise.
+- 🌍 **Teach Grey a new language** (`tools/add_language.py`): adds a language and its missing letters to a model; then
+  train on speech in that language. It needs hours of speech to get good, not minutes.
+
 ## Dialogue: closer voices and a timeline — December 2026 (code)
 - Each talker's voice is held much closer in conversations: built-in voices bring a clip of themselves as the
   reference and lead-in, plus an anti-voice push and guidance to the end (voice match 0.50 → 0.65 on 3 voice pairs).

@@ -113,6 +113,11 @@ def _kvae_decode(kvae_model, lat: torch.Tensor) -> torch.Tensor:
         return kvae_model.decode(lat.transpose(1, 2).float())[:, 0]
     out = None
     for s in range(0, T, KVAE_PIECE):
+        # (12-08 Solver sweep) a tail of <= XF frames is already held at full weight by the piece before (its ke = T, no
+        # fade-out). Decoding it again crashed (T - s < XF: the fade-in is longer than the piece) or faded a second copy
+        # of the last 0.3 s in on top (T - s = XF): takes of 32.02-32.16 s, 48.02-48.16 s, ...
+        if s and T - s <= KVAE_XF:
+            break
         e = min(T, s + KVAE_PIECE)
         ks, ke = max(0, s - KVAE_XF), min(T, e + KVAE_XF)  # kept, overlapping the neighbours by 2 * XF frames
         a0, b0 = max(0, ks - KVAE_CTX), min(T, ke + KVAE_CTX)

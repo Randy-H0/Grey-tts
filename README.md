@@ -210,12 +210,30 @@ write_ai_wav("fixed.wav", fixed, 44100)   # info["edits"]: what changed
 
 ## 🏋️ Training on your own data
 
+**1. Recordings → a labelled dataset.** One folder per speaker, any length; these are the tools Grey's own data went through.
+
 ```bash
-python preprocess.py --help          # audio -> clips, per speaker
-python transcribe.py --help          # text for each clip
-python encode_kvae.py --help         # clips -> codec latents
-python add_labels.py --help          # style / speed / loudness labels;  label_clean_gpu.py: quality labels
-python train.py --data data/my_set --out runs/my_run --init models/v16plus.pt lora_rank=16
+python prepare_dataset.py data/my_set --recordings my_recordings --lang en
+#   my_recordings/anna/*.wav, my_recordings/tom/*.mp3 ...   (or --clips list.txt if you already have the text)
+```
+
+It cuts the recordings into sentences, writes them down (Whisper), and labels every clip: pitch, loudness, speed, emotion,
+whispering, how clean it is, how high the sound really reaches, and a voice fingerprint. Stop it any time: the same command
+continues where it was.
+
+**2. Find the bad clips.**
+
+```bash
+python clean_dataset.py data/my_set            # a report, nothing changes
+python clean_dataset.py data/my_set --apply    # drop them (undo: manifest.jsonl.bak_clean)
+```
+
+It finds clips whose text isn't what is said, clips under the wrong speaker, and noisy speakers.
+
+**3. Train.**
+
+```bash
+python train.py --data data/my_set --out runs/my_run --init models/v18.6.pt lora_rank=16
 ```
 
 `train.py` takes any setting of `dacts/config.py` as `key=value` (`--resume` continues a run in `--out`). A LoRA
@@ -235,11 +253,12 @@ dacts/            the model package
   marking.py        AI label + watermark for every output
   ...               labels (style, emotion, delivery), voice embeddings, LoRA, voice to voice (vtv.py), ...
 train.py          training (and fine-tuning / LoRA: lora_rank=..., only_speakers=...)
-preprocess.py     data preparation: audio -> clips; transcribe.py, encode_kvae.py, add_labels.py,
-                  label_clean_gpu.py, relabel_band.py, extract_spkemb.py, fix_whisper_labels.py
+prepare_dataset.py   recordings -> a labelled dataset; runs transcribe.py, preprocess.py, encode_kvae.py, add_labels.py,
+                  label_clean_gpu.py, extract_spkemb.py, fix_whisper_labels.py, relabel_band.py, pack_shards.py
+clean_dataset.py  finds and drops bad clips;  verify_band.py   double-checks the bandwidth labels
 grow.py, grow_v13xl.py   growing a model's voice table / languages for new data
 configs/          small data files the front-end and labels read
-tools/            export_voicelang.py (the language-fix table for a model)
+tools/            add_language.py (teach a model a new language), export_voicelang.py (the language-fix table)
 third_party/      kvae-audio (MIT), rmvpe pitch tracker (MIT), DNSMOS quality model (CC BY 4.0)
 docs/             the samples page (GitHub Pages)
 grey.py           command line;  download_model.py   model downloads

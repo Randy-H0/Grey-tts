@@ -122,6 +122,25 @@ class Config:
     # 3M steps of cloning as a steady target. 0 = off; the v16 gate turns it off once SIM reaches 0.60.
     teacher_ckpt: str = ""
     teacher_weight: float = 0.0
+    # (12-05 V20b, Solver's copy stage) the teacher's weight stays at teacher_weight until step teacher_hold, then falls by
+    # cosine to 0 at teacher_end (0 = constant, as before); teacher_ref: the teacher also hears the v14 reference memory
+    # (a same-shape teacher reads the same 32 tokens the student does: v18.5 -> V20b)
+    teacher_hold: int = 0
+    teacher_end: int = 0
+    teacher_ref: bool = False
+    teacher_bf16: bool = False  # the frozen teacher's weights in bf16 (12-05 V20b: memory)
+    # (12-05 V20b, dacts/hourglass.py) the hourglass decoder: v18.5's outer `hg_shell` + `hg_shell` blocks at 50 Hz around a
+    # core of hg_core_layers x hg_core_dim at 50 / hg_rate Hz (you 12-05: "we can try the 625m params model")
+    dec_hourglass: bool = False
+    hg_core_dim: int = 1280
+    hg_core_layers: int = 14
+    hg_core_heads: int = 20
+    hg_shell: int = 4
+    hg_rate: int = 4
+    hg_kind: str = "new"  # "new" = a fresh core (HourglassDecoder); "wide" = v18.5's own inner blocks widened 2x (HourglassWide)
+    # (12-05 V20b) prompt frames enter the decoder CLEAN (x_t = the known latents there), in training and in the sampler
+    # (LongCat-AudioDiT's prompt handling, built in from step 0; our older pinning hurt only because it was bolted on)
+    clean_prompt: bool = False
     critic_rows: int = 4        # prompted rows per critic step (batched: free when launch-bound)
     # (11-24 train-loop rewrite, notes_solver/TRAIN_LOOP_REWRITE.md 3.2; you: "halve critic") the critic's row pool:
     # harvest steps (every critic_harvest_every-th while the pool is short) keep only REAL windows (no filler rows); a
@@ -152,6 +171,8 @@ class Config:
     # reference pass); those extra passes run without gradient, the conditional pass carries it. 1.0 = off (old rollout)
     critic_guidance: float = 1.0
     critic_pg: float = 1.0
+    critic_cfg_text_only: bool = False  # (12-09) critic rollout's unguided pass keeps prompt + reference (site: dacts.model.CFG_TEXT_ONLY)
+    critic_av: float = 0.0  # (12-06) anti-voice pass in the guided critic rollout (the site clones with 1.0)
     critic_cfg_from: float = 0.0
     critic_cfg_until: float = 1.0  # (Solver 12-01) text guidance only while cfg_from <= t < cfg_until (the site: 0.1 .. 0.7)
     # Grey Dialogue (12-02, you: "inject that conversational data in there"; dacts/dialogue.py): every Nth step trains
@@ -180,6 +201,20 @@ class Config:
     critic_sv2: str = ""                # (11-14, you via Solver) second verifier next to critic_sv: "eres2" = ERes2NetV2 zh (dacts/eres2.py)
     critic_sv_weight: float = 1.0       # inside the voice term: w1 * (1 - cos sv) + w2 * (1 - cos sv2)  (Solver: 0.7 / 0.35)
     critic_sv2_weight: float = 0.0
+    ref_from_prompt: float = 0.0     # (12-09 review) share of prompted rows whose reference segment + delivery clip come from the prompt clip (as the site serves)
+    critic_agree: float = 0.0         # (12-08, you "Let's fix this wandering then") critic rolls each row out twice, pulls the two takes together
+    critic_step_teacher: int = 0      # (12-10 Solver, step teacher) with critic_agree: every Nth paired call (2 = every second) both copies get the SAME noise; copy B is rolled out
+    #   without gradient as Ultra (midpoint, critic_teacher_steps) and copy A is pulled to B's voice vectors. 0 = off (old code path)
+    critic_teacher_steps: int = 16
+    critic_solver: str = "euler"   # (12-17 v18cf) "midpoint_reuse": the critic's rollout = the site's Full (midpoint + guidance reuse)
+    critic_step_distill: int = 0      # (12-11 Solver, v18sd) every Nth paired critic call is a step-distillation call instead: the Ultra teacher
+    #   (guided midpoint critic_teacher_steps, no gradient, flag off) gives Full's grid states; the student does ONE guided midpoint
+    #   step of Full's grid from the teacher's state, flag ON; loss = mean square((student - teacher) / dt) on generated frames. 0 = off
+    step_flag: bool = False           # (12-11) a learned vector (zero at start) added to the decoder's time embedding when the flag is on
+    #   (decoder.flag_on; env GREY_STEP_FLAG=1 at inference). Off = the model exactly as before
+    step_flag_lr: float = 1e-4
+    critic_skip_vtv: bool = False     # (12-08 Solver sweep) the critic never judges a voice-to-voice row: text rows only (they were ~65 % of its rows)
+    critic_pair_pool: bool = False    # (12-08 Solver sweep) with critic_agree: a call takes critic_pool_rows // 2 rows and rolls each out twice (no harvested row dropped)
     critic_contrast_bank: int = 256     # earlier prompts kept as negatives (more = harder look-alikes; Solver 11-14: 1024)
     enh_target_prob: float = 0.0      # (2026-11-30, you: "Let's do 1") share of rows whose target is the clip's Enhanced teacher take
     #   (<dataset>/shards/latents_enh.npy, tools/enh_teacher.py) when one exists: distils Enhance voice into one pass
@@ -259,6 +294,8 @@ class Config:
                                 # (decoder.ref_x2, zero-init: the trained ref_x keep their places, the model is unchanged)
     ref_seg_dim: int = 384      # reference encoder width
     ref_seg_layers: int = 4     # reference encoder blocks
+    ref_frames: bool = False    # (12-09) + decoder.ref_f look-ups that read every reference frame beside the tokens (needs ref_seg_tokens > 0)
+    ref_f_lr_mult: float = 1.0  # (12-09) own learning-rate multiplier for decoder.ref_f.* and ref_enc.out_f.*
     ref_seg_tokens: int = 0     # >0: squeeze the reference into this many voice tokens (owner 2026-10-28: fast); 0 = every frame
     sim_weight: float = 0.0    # speaker-similarity loss (dacts/sim_loss.py): decoded prediction vs real crop, WavLM-SV
     sim_t_min: float = 0.6     # only rows this clean (t >= this): earlier, the one-jump estimate is not a voice yet
@@ -291,6 +328,14 @@ class Config:
     # lr x new_lr_mult: they start as identities with everything to learn, the old ones only need fine-tuning
     new_params: str = ""
     new_lr_mult: float = 1.0
+    auto_new: bool = True  # (12-06) False: only new_params get new_lr_mult (not the automatic prompt_lab / ref_enc / ... adds)
+    no_ema: bool = False  # (12-06 you: no EMA) True: no weight average; saves and snapshots hold the trained weights
+    shell_lr_mult: float = 1.0  # (12-06 V20b push) decoder parts outside the new core: own rate (train.py opt_groups, LAST group)
+    teach_diff_weight: float = 0.0  # (12-06 V20b push) teacher match on the guidance differences (v - v_u / v - v_np)
+    teach_diff_rows: int = 2
+    teach_diff_u: float = 0.667  # (Solver 12-06) share of steps whose second pass is the no-text one (guidance 3 weighs it 2x)
+    teach_feat_weight: float = 0.0  # (Solver 12-06) hourglass core's result vs the teacher's block-39 stream (relative MSE)
+    hg_up_mlp: int = 0  # (Solver 12-06, V20b push) >0: hidden size of the per-frame MLP next to the hourglass split
     spk_lr_mult: float = 1.0  # speaker table's own learning rate (x lr): its rows only get sparse updates
     warmup: int = 1000
     lr_restart: int = 0           # step of a warm restart (0 = none): re-warm to lr_restart_peak * lr

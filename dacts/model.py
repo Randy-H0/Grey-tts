@@ -8,6 +8,7 @@ the target, the decoder only learns a residual refinement, which converges quick
 samples well in ~10 ODE steps.
 """
 import math
+import os
 import threading
 
 import torch
@@ -17,6 +18,22 @@ import torch.nn.functional as F
 from .config import Config
 from .mas import maximum_path
 
+
+
+def _X0_CENTER():  # (12-08) serving test switch: GREY_X0_CENTER=1 -> synthesize() centres its starting noise in time
+    return os.environ.get("GREY_X0_CENTER", "") == "1"
+
+
+# (12-09 review point 2) text-only CFG: the unguided pass drops ONLY the text (keeps prompt + reference), so text guidance no
+# longer also pushes the voice (it double-counted with prompt guidance and anti-voice). Training saw this input: notext rows
+# with a known prompt. Measured on v18ag 20k (EN136, 2 seeds, Ultra): with prompt guidance 2 -0.008; with prompt guidance 4
+# +0.0014 / +0.0038, WER not up; you 12-09: "Sounds slightly more natural". Rows without a prompt are unchanged.
+# Set by the serving code (CFG_TEXT_ONLY = True) or env GREY_CFG_TEXT_ONLY=1. Default off = the old passes exactly.
+CFG_TEXT_ONLY = False
+
+
+def _CFG_TEXT_ONLY():
+    return CFG_TEXT_ONLY or os.environ.get("GREY_CFG_TEXT_ONLY", "") == "1"
 
 def to_host(x):
     """GPU tensor -> (pinned CPU copy, event), queued without waiting; host_wait() then waits only until the GPU has
@@ -79,6 +96,13 @@ BATCH_GUIDANCE = True
 # training showed there (the real prompt + its noise at that t; the loss never covered them, so the model's own
 # trajectory there drifts off the training inputs). LongCat-AudioDiT (arXiv 2603.29339): SIM 0.769 -> 0.812.
 PROMPT_PIN = False
+# inference, prompted cloning (12-08 Solver sweep): lay the prompt's tokens out the way training does. Training aligns
+# text to audio on the SECOND encoder pass (the one that has heard the prompt's prosody), in fp32 with autocast off
+# (forward: attn). synthesize / synthesize_rows aligned the prompt on the FIRST pass, with the matmul in the caller's
+# bf16 autocast, and then used the second pass's means with those lengths. True: both alignments in fp32, and the
+# prompt's token lengths come from a second alignment on the second pass's means (the first one still feeds the
+# prosody features, as in training). False = the old path exactly.
+PROMPT_REALIGN = False
 # inference: adaptive projected guidance (APG, arXiv 2410.02416 / LongCat ablation) instead of plain CFG, e.g.
 # {"eta": 0.5, "beta": -0.3}: the guidance direction in clean-audio space, split into the part parallel to the
 # prediction (scaled by eta) and the part across it; beta = momentum. eta=1, beta=0 is exactly plain CFG.
@@ -148,7 +172,12 @@ except ImportError:  # older torch
 
 # called as PASS_HOOK(i, n) after decoder pass i of n (synthesize's flow steps): the website shows each pass as it
 # finishes (dashboard/server.py PublicQueue). None = nothing called.
+GUIDE_REUSE = False  # (12-11 Solver) midpoint sampler: guidance passes only at each step's first call, their delta reused at the midpoint (env GREY_GUIDE_REUSE=1 too)
 PASS_HOOK = None
+# (12-05, V20 plan test T2) guidance against a WEAKER model instead of the unconditional pass ("autoguidance", Karras et al.
+# 2024; or skip-layer guidance: the same decoder with some blocks skipped). AUTOGUIDE(decoder, x, t, cond, mask, g, ctx,
+# beat, notes, ref) -> the weak model's velocity for the same, fully conditioned input; None = plain guidance (the site).
+AUTOGUIDE = None
 
 
 class Attention(nn.Module):
@@ -665,10 +694,19 @@ class FlowDecoder(nn.Module):
                    if not ((i + 1) % self.ref_every == 0 and i // self.ref_every < len(self.ref_x))]
             self.ref_x2_idx = [own.index(i) if i in own else -1 for i in range(cfg.dec_layers)]
             self.ref_x2 = nn.ModuleList([CrossBlock(d, cfg.dec_heads) for _ in own])
+        # (12-09) cfg.ref_frames: a second look-up beside every ref_x that reads the full frame-level reference (the
+        # tokens + every frame); zero-init out, so the model is unchanged until it learns to use it
+        self.ref_f, self.ref_tok = None, int(getattr(cfg, "ref_seg_tokens", 0) or 0)
+        if self.ref_x is not None and getattr(cfg, "ref_frames", False) and self.ref_tok:
+            self.ref_f = nn.ModuleList([CrossBlock(d, cfg.dec_heads) for _ in range(len(self.ref_x))])
         self.norm_out = nn.LayerNorm(d, elementwise_affine=False)
         self.ada_out = nn.Linear(d, 2 * d)
         self.out = nn.Linear(d, c)
         self.use_flex = False  # FlexAttention in the blocks (set by train.py for cfg.flex_attn; not saved)
+        # (12-11 Solver, v18sd) step flag: zero-init vector added to the time embedding when flag_on (not saved). Training turns
+        # it on only inside the step-distillation student step; inference with GREY_STEP_FLAG=1 (the Full tier)
+        self.step_flag = nn.Parameter(torch.zeros(d)) if getattr(cfg, "step_flag", False) else None
+        self.flag_on = os.environ.get("GREY_STEP_FLAG", "") == "1"
         for m in (self.ada_out, self.out):
             nn.init.zeros_(m.weight)
             nn.init.zeros_(m.bias)
@@ -692,6 +730,8 @@ class FlowDecoder(nn.Module):
         c = self.t_mlp(timestep_embedding(t).to(self.t_mlp[0].weight.dtype))
         if g is not None:
             c = c + self.g_proj(g)
+        if self.step_flag is not None and self.flag_on:
+            c = c + self.step_flag.to(c.dtype)
         rot = rope(h.shape[1], h.shape[-1] // self.heads, h.device)
         bm = None
         if self.use_flex and h.is_cuda:  # one block mask for all blocks: every query sees the clip's real frames
@@ -702,13 +742,20 @@ class FlowDecoder(nn.Module):
         tapped = []
         n, saved = len(self.blocks), []
         half = n // 2 if self.skip_up is not None else 0
+        skip = getattr(self, "skip_layers", ())  # (T2 skip-layer guidance: () always, except inside that test)
         for i, blk in enumerate(self.blocks):
             if half and i >= n - half:  # second half: + the mirror block's output (block n-1-i)
                 k = i - (n - half)
                 h = h + self.skip_up[k](self.skip_down[k](self.skip_norm[k](saved[n - 1 - i])))
-            h = blk(h, mask, rot, c, bm)
+            if not (skip and i in skip):
+                h = blk(h, mask, rot, c, bm)
             if ref is not None and self.ref_x is not None and (i + 1) % self.ref_every == 0 and i // self.ref_every < len(self.ref_x):
-                h = self.ref_x[i // self.ref_every](h, ref[0], ref[1], ref[2])
+                if self.ref_f is not None:  # (12-09) the old look-up reads the tokens only; ref_f reads tokens + frames
+                    T0 = self.ref_tok
+                    h = self.ref_x[i // self.ref_every](h, ref[0][:, :T0], ref[1][:, :T0], ref[2])
+                    h = self.ref_f[i // self.ref_every](h, ref[0], ref[1], ref[2])
+                else:
+                    h = self.ref_x[i // self.ref_every](h, ref[0], ref[1], ref[2])
             elif ref is not None and self.ref_x2 is not None and self.ref_x2_idx[i] >= 0:
                 h = self.ref_x2[self.ref_x2_idx[i]](h, ref[0], ref[1], ref[2])
             if i < half:
@@ -771,7 +818,8 @@ class RefSegEncoder(nn.Module):
     at the decoder width, which the decoder cross-attends to (FlowDecoder.ref_x). Frame by frame, not pooled: the
     decoder can look up how this voice sounds on the sounds it is making."""
 
-    def __init__(self, c: int, d_out: int, d_model: int = 384, layers: int = 4, heads: int = 6, tokens: int = 0):
+    def __init__(self, c: int, d_out: int, d_model: int = 384, layers: int = 4, heads: int = 6, tokens: int = 0,
+                 frames: bool = False):
         super().__init__()
         self.inp = nn.Linear(c, d_model)
         self.blocks = nn.ModuleList([Block(d_model, heads, 2, 0.1) for _ in range(layers)])
@@ -785,6 +833,15 @@ class RefSegEncoder(nn.Module):
             self.query = nn.Parameter(torch.randn(tokens, d_model) * 0.02)
             self.pool = nn.MultiheadAttention(d_model, heads, batch_first=True)
             self.pool_norm = nn.LayerNorm(d_model)
+        # (12-09, you: "Reference segment gets squeezed into 32 tokens, can we do more") frames=True: the memory is the 32
+        # tokens FOLLOWED by every encoded reference frame (out_f, a copy of `out`), read by the decoder's ref_f look-ups;
+        # the old ref_x look-ups keep reading only the tokens. ref_f starts at zero, so the model is unchanged.
+        self.frames = bool(frames and tokens)
+        if self.frames:
+            self.out_f = nn.Linear(d_model, d_out)
+            with torch.no_grad():
+                self.out_f.weight.copy_(self.out.weight)
+                self.out_f.bias.copy_(self.out.bias)
 
     def forward(self, ref, mask):
         h = self.inp(ref)
@@ -796,7 +853,10 @@ class RefSegEncoder(nn.Module):
         h = self.norm(h)
         q = self.query[None].expand(h.shape[0], -1, -1).to(h.dtype)
         t = self.pool(q, h, h, key_padding_mask=~mask, need_weights=False)[0]
-        return self.out(self.pool_norm(t + q))
+        tok = self.out(self.pool_norm(t + q))
+        if self.frames:  # (12-09) tokens first, then the frames (padding frames zeroed; their mask is False)
+            return torch.cat([tok, self.out_f(h) * mask[..., None].to(h.dtype)], 1)
+        return tok
 
 
 class DacTTS(nn.Module):
@@ -808,7 +868,16 @@ class DacTTS(nn.Module):
             from .rhythm import SwiftRM
             self.rhythm = SwiftRM(h_dim=cfg.enc_dim, g_dim=256, d=cfg.swift_d, layers=cfg.swift_layers,
                                   heads=max(1, cfg.swift_d // 64), dropout=0.1)
-        self.decoder = FlowDecoder(cfg)
+        if getattr(cfg, "dec_hourglass", False):  # (12-05 V20b) the hourglass decoder (dacts/hourglass.py)
+            from .hourglass import HourglassDecoder, HourglassWide
+            if getattr(cfg, "hg_kind", "new") == "wide":  # (12-05, you: "reuse as much of v18g")
+                self.decoder = HourglassWide(cfg, shell=cfg.hg_shell, rate=cfg.hg_rate)
+                self.decoder._base = []  # (only from_flow needs the source decoder; a checkpoint fills the rest)
+            else:
+                self.decoder = HourglassDecoder(cfg, core_dim=cfg.hg_core_dim, core_layers=cfg.hg_core_layers,
+                                                core_heads=cfg.hg_core_heads, shell=cfg.hg_shell, rate=cfg.hg_rate)
+        else:
+            self.decoder = FlowDecoder(cfg)
         self.global_cond = GlobalCond(cfg)
         # dims of a patchified token that belong to the first `align_q` codebooks of each frame
         lat = cfg.latent_dim
@@ -846,7 +915,7 @@ class DacTTS(nn.Module):
         self.voice_enc = (VoiceRefEncoder(cfg.token_dim, self.global_cond.spk.weight.shape[1])
                           if getattr(cfg, "use_vre", False) and cfg.n_speakers > 1 else None)
         self.ref_enc = (RefSegEncoder(cfg.token_dim, cfg.dec_dim, cfg.ref_seg_dim, cfg.ref_seg_layers,
-                                      tokens=getattr(cfg, "ref_seg_tokens", 0))
+                                      tokens=getattr(cfg, "ref_seg_tokens", 0), frames=getattr(cfg, "ref_frames", False))
                         if getattr(cfg, "use_ref_seg", False) else None)
         self.code_head = None
         if getattr(cfg, "code_head", False):  # picks the actual DAC codes (dacts/codehead.py)
@@ -856,12 +925,23 @@ class DacTTS(nn.Module):
     def ref_memory(self, lat, mask, on=None):
         """Reference segment latents (B, Tr, token_dim) normalized + frame mask (B, Tr) -> the decoder's `ref` input.
         on (B,) bool: rows that use it (default: rows with any reference frame)."""
+        if getattr(self.ref_enc, "frames", False):  # (12-09 ref_frames) ONE fixed length (the 20 s cap, padding masked out):
+            # the frames reach the compiled decoder, and every new reference length recompiled it (v18rf: 52 min for 100 steps)
+            L = int(float(getattr(self.cfg, "vre_max_sec", 20.0)) * 50) // max(1, int(getattr(self.cfg, "patch", 1)))
+            T = lat.shape[1]
+            if T < L:
+                lat = F.pad(lat, (0, 0, 0, L - T))
+                mask = F.pad(mask, (0, L - T), value=False)
+            elif T > L:
+                lat, mask = lat[:, :L], mask[:, :L]
         has = mask.any(-1)
         on = has if on is None else on & has
         mask = mask.clone()
         mask[:, 0] |= ~has  # (a row without frames attends to one zero frame, gated off: no NaN)
         mem = self.ref_enc(lat, mask)
-        if mem.shape[1] != mask.shape[1]:  # voice tokens: every token is real
+        if getattr(self.ref_enc, "frames", False):  # (12-09) tokens (all real) + the frames with their own mask
+            mask = torch.cat([torch.ones(mem.shape[0], self.ref_enc.tokens, dtype=torch.bool, device=mem.device), mask], 1)
+        elif mem.shape[1] != mask.shape[1]:  # voice tokens: every token is real
             mask = torch.ones(mem.shape[:2], dtype=torch.bool, device=mem.device)
         return mem, mask, on.float()
 
@@ -1201,11 +1281,13 @@ class DacTTS(nn.Module):
             ua = uniform_attn(x_mask.sum(1), y_mask.sum(1), x_mask.shape[1], y_mask.shape[1]).transpose(1, 2).to(mu_x.dtype)
             cond = torch.cat([ua @ mu_x, ua @ h.to(mu_x.dtype)], dim=-1)
         pitch_rows = None  # VTV rows in exact-pitch mode with the pitch-following loss (cfg.vtv_pitch_weight)
+        vtv_rows = None  # (12-08 Solver sweep) this batch's voice-to-voice rows, for the critic's row pick (cfg.critic_skip_vtv)
         if (hints or {}).get("pitch_rows") is not None:  # (11-18, singing branch) sung rows judged by RMVPE too
             pitch_rows = hints["pitch_rows"].to(y.device)
         if vtv is not None and self.vtv_in is not None and contour is not None:  # voice-to-voice rows: the recording's
             from .vtv import contour_feats                                       # content + contour, not the text
             content, vrows = vtv[0], vtv[1]
+            vtv_rows = vrows
             exact = vtv[2] if len(vtv) > 2 else None
             cv = contour
             if exact is not None:  # exact-pitch rows: the pitch channel is the recording's RMVPE pitch where RMVPE
@@ -1228,7 +1310,8 @@ class DacTTS(nn.Module):
             beat = self.beat_features(labels["bpm"], kb, y.shape[1])  # dropped / missing tempo -> no metronome
         out.update(self.flow_loss(y, cond, y_mask, g, codes=codes if self.code_head is not None else None, repa=repa,
                                   prompted=prompted, corrupt=corrupt, known=known, nocond=nt, beat=beat, notes=nfe,
-                                  clab=clab, hints=hints, ref_seg=ref_seg, spk_rep=spk_rep, pitch_rows=pitch_rows, zs_rows=zs_rows))
+                                  clab=clab, hints=hints, ref_seg=ref_seg, spk_rep=spk_rep, pitch_rows=pitch_rows, zs_rows=zs_rows,
+                                  vtv_rows=vtv_rows))
         return out
 
     def prominence(self, attn, word_ids, contour, y_mask, nw=None):
@@ -1274,7 +1357,8 @@ class DacTTS(nn.Module):
         return f * present.float()[:, None, None]
 
     def flow_loss(self, x1, cond, mask, g, codes=None, repa=None, prompted=None, corrupt=None, known=None, nocond=None,
-                  beat=None, notes=None, clab=None, hints=None, ref_seg=None, spk_rep=None, pitch_rows=None, zs_rows=None):
+                  beat=None, notes=None, clab=None, hints=None, ref_seg=None, spk_rep=None, pitch_rows=None, zs_rows=None,
+                  vtv_rows=None):
         b = x1.shape[0]
         t = torch.sigmoid(torch.randn(b, device=x1.device))  # logit-normal: focus on mid-noise levels
         t_min = getattr(self.cfg, "real_t_min", 0.0)  # (v13S on real recordings, 2026-10-25: only the end of the path,
@@ -1321,7 +1405,16 @@ class DacTTS(nn.Module):
             # them after it waited for the whole decoder forward (2026-11-01, speedups/ZIPPY_REPORT.md 2D)
             sel = pitch_rows & (t >= getattr(self.cfg, "vtv_rmvpe_t_min", 0.6)) & (keep > 0)
             vp_host = to_host(torch.cat([sel[:, None], gen], 1))
-        v = self.decoder(x_t, t, cond, mask, g, tap=taps or None, ctx=ctx, beat=beat, notes=notes, ref=ref_seg)
+        x_in = x_t
+        if known is not None and getattr(self.cfg, "clean_prompt", False):  # (12-05 V20b) the prompt frames clean
+            x_in = torch.where(known[..., None], src.to(x_t.dtype), x_t)
+        fw = float(getattr(self.cfg, "teach_feat_weight", 0.0)) if self.training else 0.0
+        td_ = getattr(self, "_teacher_dec", None)
+        want_mid = fw > 0 and td_ is not None and not taps and type(self.decoder).__module__.endswith("hourglass")
+        v = self.decoder(x_in, t, cond, mask, g, tap="mid" if want_mid else (taps or None), ctx=ctx, beat=beat, notes=notes, ref=ref_seg)
+        h_mid = None
+        if want_mid:
+            v, h_mid = v
         H = {}
         if taps:
             v, hs = v
@@ -1333,8 +1426,44 @@ class DacTTS(nn.Module):
         td = getattr(self, "_teacher_dec", None)  # frozen teacher decoder (set by train.py; not a submodule, not saved)
         if self.training and td is not None and getattr(self.cfg, "teacher_weight", 0.0) > 0:
             with torch.no_grad():  # (same inputs as the student, without the v14 reference segment: its memory is
-                vt = td(x_t, t, cond, mask, g, ctx=ctx, beat=beat, notes=notes).float()  # the student's own size)
+                vt = td(x_t, t, cond, mask, g, ctx=ctx, beat=beat, notes=notes,  # the student's own size)
+                        ref=ref_seg if getattr(self.cfg, "teacher_ref", False) else None,  # (12-05: unless same-shape)
+                        tap=int(self.decoder.idx_out[0]) - 1 if h_mid is not None else None)  # (v18.5 block 39: where h + up sits)
+                if h_mid is not None:
+                    vt, h39 = vt
+                vt = vt.float()
             out["teach"] = ((v - vt) ** 2 * gen[..., None]).sum() / (gen.sum() * self.cfg.token_dim)
+            if h_mid is not None:  # (Solver 12-06) feature target: the core's result vs v18.5's stream after block 39, gen frames
+                gm_ = gen[..., None].float()
+                h39f = h39.detach().float()
+                out["tfeat"] = fw * ((h_mid.float() - h39f) ** 2 * gm_).sum() / ((h39f ** 2) * gm_).sum().clamp(min=1e-6)
+            # (12-06 V20b push) the guidance differences matched to the teacher's on a few prompted rows: the site runs
+            # v = c + 2(c - u) + 1(c - np) + ..., and the probe (notes_solver/v20/probe/fwd_probe_150k) found the prompt's
+            # effect is ~6 % of the copy error (plain MSE barely sees it; the student reproduced -0.63 of it at t=0.5).
+            # Second pass per step (Solver 12-06): "u" (no text) with teach_diff_u, else "np" (text kept). Both as the
+            # site sampler gives them (hourglass _as_trained): prompt span noised, no ctx, reference weight 0, g kept.
+            dw, dk = getattr(self.cfg, "teach_diff_weight", 0.0), int(getattr(self.cfg, "teach_diff_rows", 2))
+            if dw > 0 and ctx is not None and dk > 0:
+                cand = (known.any(1) & (keep > 0) & gen.any(1)).nonzero().flatten()
+                if cand.numel() > 0:
+                    r = cand[torch.randperm(cand.numel(), device=cand.device)[:dk]]
+                    # (12-06) NOT trimmed: the batch's own length (one of the plan's few fixed lengths), so the compiled
+                    # decoder reuses its programs. Trimmed lengths were new almost every step (rope() is cached per length):
+                    # a recompile per step compiled, ~20 % more memory eager. Batches are length-bucketed: little padding.
+                    Tm = x1.shape[1]
+                    sub = lambda a: None if a is None else a[r, :Tm]  # noqa: E731  (time-shaped inputs only)
+                    gr_ = None if g is None else g[r]
+                    use_u = bool(torch.rand(()) < float(getattr(self.cfg, "teach_diff_u", 0.667)))
+                    c2 = sub(cond) * 0 if use_u else sub(cond)
+                    ref_np = None if ref_seg is None else (ref_seg[0][r], ref_seg[1][r], torch.zeros_like(ref_seg[2][r]))
+                    xr, tr, mr = x_t[r, :Tm], t[r], mask[r, :Tm]
+                    v_np = self.decoder(xr, tr, c2, mr, gr_, ctx=None, beat=sub(beat), notes=sub(notes), ref=ref_np).float()
+                    with torch.no_grad():
+                        vt_np = td(xr, tr, c2, mr, gr_, ctx=None, beat=sub(beat), notes=sub(notes),
+                                   ref=ref_np if getattr(self.cfg, "teacher_ref", False) else None).float()
+                    gr = gen[r, :Tm][..., None]
+                    d = (v[r, :Tm] - v_np) - (vt[r, :Tm] - vt_np)
+                    out["tdiff"] = dw * (d ** 2 * gr).sum() / (gr.sum().clamp(min=1) * self.cfg.token_dim)
         cn = getattr(self, "_contour_ref", None)  # frozen ContourNet (set by train.py; not a submodule, not saved)
         if self.training and getattr(self.cfg, "pitch_weight", 0) > 0 and notes is not None and cn is not None:
             sungf = (notes[..., 1] > 0) & (notes[..., 3] > 0) & gen
@@ -1380,6 +1509,13 @@ class DacTTS(nn.Module):
             from .voice_critic import critic_windows
             p = self.cfg.patch
             ok = (keep > 0) if nocond is None else (keep > 0) & ~nocond
+            # (12-08 Solver sweep, cfg.critic_skip_vtv) voice-to-voice rows carry the recording's content + pitch in cond,
+            # not text: they were ~65 % of the rows judged here (vtv_share) and are rolled out with the text-clone sampler.
+            # On: text rows only, for normal and word-gap windows alike (before the zero-shot test below, so its
+            # fall-back is "any text row", never a voice-to-voice row). Off: exactly the old pick.
+            skip_v = vtv_rows is not None and bool(getattr(self.cfg, "critic_skip_vtv", False))
+            if skip_v:
+                ok = ok & ~vtv_rows.to(ok.device)
             alt = getattr(self, "_critic_alt", None)  # (11-14 Solver, cfg.critic_skip_alt) damaged-target rows: not judged
             if alt is not None:  # (12-04 v18enh2) teacher takes (3) are never judged: the critic pulls toward real audio only
                 alt = alt.to(ok.device)
@@ -1394,6 +1530,8 @@ class DacTTS(nn.Module):
             if ce > 0 and (eo or float(torch.rand(())) < ce):  # (11-22) voice match on the filled-in words of word-gap rows
                 from .voice_critic import critic_edit_windows
                 ok_e = (keep > 0) if nocond is None else (keep > 0) & ~nocond  # (not limited to zero-shot rows)
+                if skip_v:
+                    ok_e = ok_e & ~vtv_rows.to(ok_e.device)
                 out["_critic"] = critic_edit_windows(x1, cond, mask, ctx, g, ref_seg, gen, known & mask, ok_e,
                                                      rows=self.cfg.critic_rows, win=self.cfg.critic_win // p,
                                                      gap_min=-(-15 // p), gap_max=(int(getattr(self.cfg, "critic_crop", 150)) - 20) // p)
@@ -1446,7 +1584,7 @@ class DacTTS(nn.Module):
                    word_vowels=None, note_guidance=1.0, note_cfg=False, prompt_labels=None, emph_stretch=0.0, word_ms=None,
                    word_tok=None, durations_only=False, align_to=None, start_t=None, record=None, ref_seg=None, short_fix=True,
                    cfg_from=0.0, prompt_guidance_from=0.0, anti_voice=0.0,
-                   np_drop_pe=False, guid_w=None, infill=None):
+                   np_drop_pe=False, guid_w=None, infill=None, guide_reuse=None, cfg_rescale=None):
         """Returns normalized latents (B, Ty*patch, latent_dim) and frame lengths.
         word_ms / word_tok: a length in ms per word (None = the model's) and each token's word index (-1: none) --
         the site's Timing mode (owner 2026-10-23). durations_only: return the token durations (frames) right after they
@@ -1579,6 +1717,9 @@ class DacTTS(nn.Module):
             logp = 2 * mu_a @ y_a.transpose(1, 2) - (y_a ** 2).sum(-1)[:, None, :] - (mu_a ** 2).sum(-1)[:, :, None]
             m = torch.ones(1, n, tp, dtype=torch.bool, device=pl.device)
             durations = durations.clone()
+            if PROMPT_REALIGN:  # (12-08 Solver sweep) the scores in fp32, as training computes them
+                with torch.autocast(device_type=pl.device.type, enabled=False):
+                    logp = 2 * mu_a @ y_a.transpose(1, 2) - (y_a ** 2).sum(-1)[:, None, :] - (mu_a ** 2).sum(-1)[:, :, None]
             pa = maximum_path(logp, m)  # (1, n, tp) prompt token -> frame alignment
             actual = pa.sum(-1)  # how long each prompt token really lasted
             if self.encoder.pctx is not None and contour_net is not None:
@@ -1591,6 +1732,11 @@ class DacTTS(nn.Module):
                 pctx[:, :n] = f.expand(tokens.shape[0], -1, -1)
                 plain_enc = (mu_x, h)  # (the prompt-less guidance pass reads the text without the prompt's prosody)
                 mu_x, h = encoder(tokens, x_mask, g, lm, emph=emph, pctx=pctx, tlab=tlab)
+                if PROMPT_REALIGN:  # (12-08 Solver sweep) the prompt's token lengths from THIS pass's means: the means the
+                    with torch.autocast(device_type=pl.device.type, enabled=False):  # decoder gets, laid out as in training
+                        mu_b = mu_x[:1, :n].float().index_select(-1, self.align_idx)
+                        lp2 = 2 * mu_b @ y_a.transpose(1, 2) - (y_a ** 2).sum(-1)[:, None, :] - (mu_b ** 2).sum(-1)[:, :, None]
+                        actual = maximum_path(lp2, m).sum(-1)
                 if dur_cont is not None:  # new durations from the informed encoder
                     logw = dur_sample(h, x_mask)
                     dur_cont = tame(torch.expm1(logw.float()).clamp(min=0) * length_scale * x_mask)
@@ -1782,6 +1928,13 @@ class DacTTS(nn.Module):
 
         # integrate in fp32 (the decoder itself may run under bf16 autocast)
         x = torch.randn(cond.shape[0], cond.shape[1], self.cfg.token_dim, device=cond.device) * temperature
+        if _X0_CENTER():  # (12-08 Solver test, default off) remove the starting noise's per-channel time-average over the
+            # generated frames: a voice is the time-constant part of the latents, so the noise's own average may read as a
+            # small random voice offset (seeds shift voice match across all speakers at once)
+            gm = y_mask.clone()
+            gm[:, :tp] = False
+            gmf = gm[..., None].to(x.dtype)
+            x = x - gmf * (x * gmf).sum(1, keepdim=True) / gmf.sum(1, keepdim=True).clamp(min=1.0)
         if start_t is not None and align_to is not None:  # part-way: the real latents re-noised to start_t
             x0 = torch.randn_like(x)
             x = (1 - (1 - self.cfg.sigma_min) * start_t) * x0 + start_t * align_to.float().to(x.device)[:, : x.shape[1]]
@@ -1906,13 +2059,14 @@ class DacTTS(nn.Module):
             """Classifier-free guidance: plain (vu + w (vc - vu)), or APG when APG is set (see APG at the top)."""
             A = APG if apg is None else (apg or None)  # per call (e.g. the website), else the module default
             if A is None:
-                if CFG_MODE:
+                CM_ = {"rescale": float(cfg_rescale)} if cfg_rescale is not None else CFG_MODE  # (12-17 per call: the site's Full)
+                if CM_:
                     m_ = y_mask[..., None].to(vc.dtype)
-                    if CFG_MODE.get("zero_star"):
+                    if CM_.get("zero_star"):
                         s_ = (vc * vu * m_).sum((1, 2), keepdim=True) / (vu * vu * m_).sum((1, 2), keepdim=True).clamp(min=1e-8)
                         vu = vu * s_
                     v_ = vu + guidance * (vc - vu)
-                    phi = CFG_MODE.get("rescale", 0.0)
+                    phi = CM_.get("rescale", 0.0)
                     if phi:
                         n_ = m_.sum((1, 2), keepdim=True).clamp(min=1)
                         sd = lambda q: (((q - (q * m_).sum((1, 2), keepdim=True) / n_) ** 2 * m_).sum((1, 2), keepdim=True) / n_).sqrt()  # noqa: E731
@@ -1932,7 +2086,9 @@ class DacTTS(nn.Module):
 
         stacked = {}
 
-        def velocity_batched(x, tval):
+        gd_last = [None]  # (12-11 Solver, GREY_GUIDE_REUSE=1) the last full call's guidance delta (v - vc), reused at the midpoint
+
+        def velocity_batched(x, tval, c_only=False):
             """Same as velocity(), but every guidance pass of this step in ONE decoder call (stacked on the batch):
             a TTS line is short, so a pass alone leaves the GPU mostly idle (2026-10-21: ~2x faster with
             speaker guidance on). Passes differ only in global cond / text cond / prompt / notes; a missing prompt or
@@ -1940,20 +2096,22 @@ class DacTTS(nn.Module):
             zc = torch.zeros_like(ctx) if ctx is not None else None
             zn = torch.zeros_like(nfe) if nfe is not None else None
             P = [("c", g, cond, ctx, nfe)]  # (name, global cond, text cond, prompt, notes)
-            cfg_now = use_cfg and cfg_from <= t_now[0] < cfg_until
+            cfg_now = use_cfg and cfg_from <= t_now[0] < cfg_until and not c_only
             if cfg_now:
-                P.append(("u", g, torch.zeros_like(cond), zc, zn if note_cfg else nfe))  # note_cfg: no-text pass also note-less (singing: guidance pulls to the written pitch)
+                P.append(("u", g, torch.zeros_like(cond), ctx if _CFG_TEXT_ONLY() else zc, zn if note_cfg else nfe))  # note_cfg: no-text pass also note-less (singing: guidance pulls to the written pitch)
             for on, name, gv in ((use_lg, "lg", g_plain), (use_bg, "bg", g_lowband), (use_wg, "wg", g_normal),
                                  (use_sg, "sg", g_nospk), (use_langg, "lang", g_nolang)):
-                if on:
+                if on and not c_only:
                     P.append((name, gv, cond, ctx, nfe))
-            if use_ng:
+            if c_only:  # (12-11 reuse: the conditional pass alone)
+                pass
+            elif use_ng:
                 P.append(("ng", g, cond, ctx, zn))
-            if use_st:
+            if use_st and not c_only:
                 P += [("st_on", g_st_on, cond, ctx, nfe), ("st_off", g_st_off, cond, ctx, nfe)]
-            if use_np and prompt_guidance_from <= t_now[0] < prompt_guidance_until:
+            if use_np and prompt_guidance_from <= t_now[0] < prompt_guidance_until and not c_only:
                 P.append(("np", g_np, cond_np, zc, nfe))
-            if use_av and prompt_guidance_from <= t_now[0] < prompt_guidance_until:
+            if use_av and prompt_guidance_from <= t_now[0] < prompt_guidance_until and not c_only:
                 P.append(("av", g, cond, ctx_av, nfe))
             n, b = len(P), x.shape[0]
             key = tuple(p[0] for p in P)
@@ -1961,11 +2119,15 @@ class DacTTS(nn.Module):
                 cat = lambda i: torch.cat([p[i] for p in P])  # noqa: E731
                 stacked[key] = (cat(2), torch.cat([y_mask] * n), None if g is None else cat(1), None if ctx is None else cat(3),
                                 None if beat is None else torch.cat([beat] * n), None if nfe is None else cat(4),
-                                refs([0.0 if p[0] in ("u", "np") else 1.0 for p in P for _ in range(b)]))
+                                refs([0.0 if (p[0] == "np" or (p[0] == "u" and not _CFG_TEXT_ONLY())) else 1.0 for p in P for _ in range(b)]))
             c_, m_, g_, x_ctx, b_, n_, r_ = stacked[key]
             out = decoder(torch.cat([x] * n), tval.expand(n * b), c_, m_, g_, ctx=x_ctx, beat=b_, notes=n_, ref=r_).float()
             V = {p[0]: out[i * b:(i + 1) * b] for i, p in enumerate(P)}
             vc = V["c"]
+            if c_only:
+                return vc
+            if AUTOGUIDE is not None and cfg_now:  # (T2: the weak model's conditioned pass stands in for the unconditional one)
+                V["u"] = AUTOGUIDE(decoder, x, tval.expand(b), cond, y_mask, g, ctx, beat, nfe, refs([1.0] * b)).float()
             v = cfg_combine(x, tval, vc, V["u"]) if cfg_now else vc
             for on, name, w in ((use_lg, "lg", label_guidance), (use_bg, "bg", band_guidance),
                                 (use_wg, "wg", whisper_guidance), (use_sg, "sg", spk_guidance),
@@ -1978,12 +2140,15 @@ class DacTTS(nn.Module):
                 v = v + (prompt_guidance - 1.0) * (vc - V["np"])
             if "av" in V:
                 v = v + anti_voice * (vc - V["av"])
+            gd_last[0] = v - vc
             return v
 
-        def velocity(x, tval):
+        def velocity(x, tval, c_only=False):
             if BATCH_GUIDANCE and (g is not None or not any((use_lg, use_bg, use_wg, use_sg, use_langg, use_st))):
-                return velocity_batched(x, tval)
+                return velocity_batched(x, tval, c_only)
             t = tval.expand(x.shape[0])
+            if c_only:
+                return dec(x, t, cond, y_mask, g, ctx=ctx).float()
             if use_cfg and cfg_from <= t_now[0] < cfg_until:
                 vc, vu = dec2(torch.cat([x, x]), torch.cat([t, t]), cond2, mask2, g2, ctx=ctx2).float().chunk(2)
                 v = cfg_combine(x, tval, vc, vu)
@@ -2019,6 +2184,7 @@ class DacTTS(nn.Module):
                 v = v + (prompt_guidance - 1.0) * (vc - vnp)
             if use_av and prompt_guidance_from <= t_now[0] < prompt_guidance_until:
                 v = v + anti_voice * (vc - dec(x, t, cond, y_mask, g, ctx=ctx_av).float())
+            gd_last[0] = v - vc
             return v
 
         if schedule is not None:  # explicit step times 0 = t0 < ... < tN = 1 (e.g. an EPSS-style schedule)
@@ -2032,8 +2198,12 @@ class DacTTS(nn.Module):
         handover = None
         if pick_codes and self.code_head is not None:
             code_t = self.cfg.code_t if code_t is None else code_t
-        pin_x0 = x / max(float(temperature), 1e-6) if ((PROMPT_PIN or (infill is not None and infill.get("pin_prompt"))) and tp) else None  # unit noise, as in training
+        clean_p = bool(getattr(self.cfg, "clean_prompt", False))  # (12-05 V20b: the prompt frames clean at every step, as trained)
+        pin_x0 = x / max(float(temperature), 1e-6) if ((PROMPT_PIN or clean_p or (infill is not None and infill.get("pin_prompt"))) and tp) else None  # unit noise, as in training
         pin_x1 = prompt["latents"].float().to(x.device) if pin_x0 is not None else None
+        if type(self.decoder).__module__.endswith("hourglass"):  # (12-06 V20b sampler fix, dacts/hourglass.py _as_trained)
+            self.decoder._pin = ((tp, pin_x0[0, :tp], pin_x1.reshape(-1, pin_x1.shape[-1])[:tp], self.cfg.sigma_min)
+                                 if (clean_p and pin_x0 is not None) else None)
 
         inf_x0 = x / max(float(temperature), 1e-6) if (inf is not None and infill.get("pin", True)) else None  # (11-24 pin=False: the real audio after only as known context)
 
@@ -2052,13 +2222,14 @@ class DacTTS(nn.Module):
             if soft_x0 is not None and float(tv) < float(soft["until"]):
                 x_[:, soft_f] = (1 - (1 - self.cfg.sigma_min) * tv) * soft_x0[:, soft_f] + tv * soft_l
             if pin_x0 is not None:
-                x_[:, :tp] = (1 - (1 - self.cfg.sigma_min) * tv) * pin_x0[:, :tp] + tv * pin_x1
+                x_[:, :tp] = pin_x1 if clean_p else (1 - (1 - self.cfg.sigma_min) * tv) * pin_x0[:, :tp] + tv * pin_x1
             if inf_x0 is not None:  # (speech editing) the real audio after the edit, at this step's noise level
                 s0_, suf_ = inf
                 e_ = s0_ + suf_.shape[1]
                 x_[:, s0_:e_] = (1 - (1 - self.cfg.sigma_min) * tv) * inf_x0[:, s0_:e_] + tv * suf_
             return x_
         ts_f = ts.tolist()  # (one sync for the whole schedule; t_now gives each evaluation its time as a float)
+        reuse = bool(guide_reuse) if guide_reuse is not None else (GUIDE_REUSE or os.environ.get("GREY_GUIDE_REUSE", "") == "1")  # (12-11 Solver; 12-14 per request: the site's Full)
         for i in range(steps):
             x = pin(x, ts[i])
             t_now[0] = ts_f[i]
@@ -2069,7 +2240,10 @@ class DacTTS(nn.Module):
             if solver == "midpoint":  # 2nd order: 2 evaluations per step, far less smoothing per evaluation
                 x_mid = pin(x + 0.5 * dt * velocity(x, ts[i]), ts[i] + 0.5 * dt)
                 t_now[0] = ts_f[i] + 0.5 * (ts_f[i + 1] - ts_f[i])
-                x = x + dt * velocity(x_mid, ts[i] + 0.5 * dt)
+                if reuse:  # the conditional pass at the midpoint + the first call's guidance delta
+                    x = x + dt * (velocity(x_mid, ts[i] + 0.5 * dt, True) + gd_last[0])
+                else:
+                    x = x + dt * velocity(x_mid, ts[i] + 0.5 * dt)
             else:
                 v_i = velocity(x, ts[i])
                 if trace is not None:  # (t, velocity) along the path: where the trajectory bends
@@ -2099,7 +2273,7 @@ class DacTTS(nn.Module):
                         lang_guidance=1.0, prompt_guidance=1.0, prompt_guidance_until=1.0, prompt_guidance_from=0.0,
                         anti_voice=0.0, apg=None, schedule=None, dlv=None, ref_seg=None, contour_net=None,
                         prompt_labels=None, target_len=None, post_length=None, short_fix=True, np_drop_pe=False,
-                        guid_w=None):
+                        guid_w=None, guide_reuse=None, cfg_rescale=None):
         """(12-01, multi-request batching) synthesize() for a batch whose rows are DIFFERENT requests: each row its own
         text, voice and (optional) prompt clip of its own length. A separate code path on purpose -- synthesize() is
         untouched (the training critic, the teacher jobs and batch-1 site takes stay byte-for-byte the same).
@@ -2204,7 +2378,12 @@ class DacTTS(nn.Module):
                 mu_a = mu_x[b_:b_ + 1, :n].float().index_select(-1, self.align_idx)
                 y_a = pls[b_][None].index_select(-1, self.align_idx)
                 logp = 2 * mu_a @ y_a.transpose(1, 2) - (y_a ** 2).sum(-1)[:, None, :] - (mu_a ** 2).sum(-1)[:, :, None]
+                if PROMPT_REALIGN:  # (12-08 Solver sweep) the scores in fp32, as training computes them
+                    with torch.autocast(device_type=dev.type, enabled=False):
+                        y_a = y_a.float()
+                        logp = 2 * mu_a @ y_a.transpose(1, 2) - (y_a ** 2).sum(-1)[:, None, :] - (mu_a ** 2).sum(-1)[:, :, None]
                 pa_rows[b_] = maximum_path(logp, torch.ones(1, n, tp, dtype=torch.bool, device=dev))
+            act_rows = {}  # (PROMPT_REALIGN) row -> the prompt's token lengths re-aligned on the second pass's means
             if self.encoder.pctx is not None and contour_net is not None:
                 pctx = torch.zeros(*tokens.shape, PCTX_DIM, device=dev)
                 for b_, pa in pa_rows.items():
@@ -2214,13 +2393,21 @@ class DacTTS(nn.Module):
                     pctx[b_, : n0s[b_]] = f[0]
                 plain_enc = (mu_x, h)
                 mu_x, h = encoder(tokens, x_mask, g, lm, emph=None, pctx=pctx, tlab=None)
+                if PROMPT_REALIGN:  # (12-08 Solver sweep) as synthesize: each prompt laid out on THIS pass's means, in fp32
+                    for b_ in pa_rows:
+                        n, tp = n0s[b_], tps[b_]
+                        with torch.autocast(device_type=dev.type, enabled=False):
+                            mu_b = mu_x[b_:b_ + 1, :n].float().index_select(-1, self.align_idx)
+                            y_b = pls[b_][None].float().index_select(-1, self.align_idx)
+                            lp2 = 2 * mu_b @ y_b.transpose(1, 2) - (y_b ** 2).sum(-1)[:, None, :] - (mu_b ** 2).sum(-1)[:, :, None]
+                            act_rows[b_] = maximum_path(lp2, torch.ones(1, n, tp, dtype=torch.bool, device=dev)).sum(-1)
                 logw = dur_sample(h, x_mask)
                 dur_cont = tame(torch.expm1(logw.float()).clamp(min=0) * length_scale * x_mask)
                 durations = torch.round(dur_cont)
             durations = durations.clone()
             for b_, pa in pa_rows.items():
                 n = n0s[b_]
-                actual = pa.sum(-1)  # (1, n)
+                actual = act_rows[b_] if b_ in act_rows else pa.sum(-1)  # (1, n)
                 timing = float(prompts[b_].get("timing", 0.0))
                 if timing > 0:  # synthesize()'s prompt pacing, on this row alone
                     pred = durations[b_:b_ + 1, :n].float()
@@ -2344,13 +2531,14 @@ class DacTTS(nn.Module):
         def cfg_combine(x_, tval, vc, vu):  # (synthesize()'s; it already works per row)
             A = APG if apg is None else (apg or None)
             if A is None:
-                if CFG_MODE:
+                CM_ = {"rescale": float(cfg_rescale)} if cfg_rescale is not None else CFG_MODE  # (12-17 per call: the site's Full)
+                if CM_:
                     m_ = y_mask[..., None].to(vc.dtype)
-                    if CFG_MODE.get("zero_star"):
+                    if CM_.get("zero_star"):
                         s_ = (vc * vu * m_).sum((1, 2), keepdim=True) / (vu * vu * m_).sum((1, 2), keepdim=True).clamp(min=1e-8)
                         vu = vu * s_
                     v_ = vu + guidance * (vc - vu)
-                    phi = CFG_MODE.get("rescale", 0.0)
+                    phi = CM_.get("rescale", 0.0)
                     if phi:
                         n_ = m_.sum((1, 2), keepdim=True).clamp(min=1)
                         sd = lambda q: (((q - (q * m_).sum((1, 2), keepdim=True) / n_) ** 2 * m_).sum((1, 2), keepdim=True) / n_).sqrt()  # noqa: E731
@@ -2370,30 +2558,34 @@ class DacTTS(nn.Module):
 
         stacked = {}
 
-        def velocity(x_, tval):  # every guidance pass of every row in one decoder call (as velocity_batched)
+        gd_rows = [None]  # (12-11 GREY_GUIDE_REUSE) the last full call's guidance delta
+
+        def velocity(x_, tval, c_only=False):  # every guidance pass of every row in one decoder call (as velocity_batched)
             zc = torch.zeros_like(ctx) if ctx is not None else None
             P = [("c", g, cond, ctx)]
-            cfg_now = use_cfg and cfg_from <= t_now[0] < cfg_until
+            cfg_now = use_cfg and cfg_from <= t_now[0] < cfg_until and not c_only
             if cfg_now:
-                P.append(("u", g, torch.zeros_like(cond), zc))
+                P.append(("u", g, torch.zeros_like(cond), ctx if _CFG_TEXT_ONLY() else zc))  # (12-09 text-only CFG, see CFG_TEXT_ONLY)
             for on, name, gv in ((use_lg, "lg", g_plain), (use_bg, "bg", g_lowband), (use_wg, "wg", g_normal),
                                  (use_sg, "sg", g_nospk), (use_langg, "lang", g_nolang)):
-                if on:
+                if on and not c_only:
                     P.append((name, gv, cond, ctx))
-            if use_np and prompt_guidance_from <= t_now[0] < prompt_guidance_until:
+            if use_np and prompt_guidance_from <= t_now[0] < prompt_guidance_until and not c_only:
                 P.append(("np", g_np, cond_np, zc))
-            if use_av and prompt_guidance_from <= t_now[0] < prompt_guidance_until:
+            if use_av and prompt_guidance_from <= t_now[0] < prompt_guidance_until and not c_only:
                 P.append(("av", g, cond, ctx_av))
             n = len(P)
             key = tuple(q[0] for q in P)
             if key not in stacked:
                 cat = lambda i: torch.cat([q[i] for q in P])  # noqa: E731
                 stacked[key] = (cat(2), torch.cat([y_mask] * n), cat(1), None if ctx is None else cat(3),
-                                refs([0.0 if q[0] in ("u", "np") else 1.0 for q in P for _ in range(B)]))
+                                refs([0.0 if (q[0] == "np" or (q[0] == "u" and not _CFG_TEXT_ONLY())) else 1.0 for q in P for _ in range(B)]))
             c_, m_, g_, x_ctx, r_ = stacked[key]
             out = decoder(torch.cat([x_] * n), tval.expand(n * B), c_, m_, g_, ctx=x_ctx, beat=None, notes=None, ref=r_).float()
             V = {q[0]: out[i * B:(i + 1) * B] for i, q in enumerate(P)}
             vc = V["c"]
+            if c_only:
+                return vc
             v = cfg_combine(x_, tval, vc, V["u"]) if cfg_now else vc
             for on, name, w in ((use_lg, "lg", label_guidance), (use_bg, "bg", band_guidance),
                                 (use_wg, "wg", whisper_guidance), (use_langg, "lang", lang_guidance)):
@@ -2405,6 +2597,7 @@ class DacTTS(nn.Module):
                 v = v + pgw * (vc - V["np"])
             if "av" in V:
                 v = v + anti_voice * (vc - V["av"])
+            gd_rows[0] = v - vc
             return v
 
         if schedule is not None:
@@ -2413,7 +2606,10 @@ class DacTTS(nn.Module):
         else:
             u = torch.linspace(0, 1, steps + 1, device=dev)
             ts = u + sway * (torch.cos(math.pi / 2 * u) - 1 + u)
-        pin_x0 = x / max(float(temperature), 1e-6) if (PROMPT_PIN and any(tps)) else None
+        clean_p = bool(getattr(self.cfg, "clean_prompt", False))  # (12-05 V20b: the prompt frames clean, as trained)
+        pin_x0 = x / max(float(temperature), 1e-6) if ((PROMPT_PIN or clean_p) and any(tps)) else None
+        if type(self.decoder).__module__.endswith("hourglass"):  # (12-06) the as-trained fix covers synthesize only, not rows yet
+            self.decoder._pin = None
 
         def pin(x_, tv):
             if pin_x0 is None:
@@ -2422,9 +2618,10 @@ class DacTTS(nn.Module):
             for b_, z in enumerate(pls):
                 if z is not None:
                     tp = tps[b_]
-                    x_[b_, :tp] = (1 - (1 - self.cfg.sigma_min) * tv) * pin_x0[b_, :tp] + tv * z
+                    x_[b_, :tp] = z if clean_p else (1 - (1 - self.cfg.sigma_min) * tv) * pin_x0[b_, :tp] + tv * z
             return x_
         ts_f = ts.tolist()
+        reuse = bool(guide_reuse) if guide_reuse is not None else (GUIDE_REUSE or os.environ.get("GREY_GUIDE_REUSE", "") == "1")  # (12-11 Solver; 12-14 per request: the site's Full)
         for i in range(steps):
             x = pin(x, ts[i])
             t_now[0] = ts_f[i]
@@ -2432,7 +2629,10 @@ class DacTTS(nn.Module):
             if solver == "midpoint":
                 x_mid = pin(x + 0.5 * dt * velocity(x, ts[i]), ts[i] + 0.5 * dt)
                 t_now[0] = ts_f[i] + 0.5 * (ts_f[i + 1] - ts_f[i])
-                x = x + dt * velocity(x_mid, ts[i] + 0.5 * dt)
+                if reuse:
+                    x = x + dt * (velocity(x_mid, ts[i] + 0.5 * dt, True) + gd_rows[0])
+                else:
+                    x = x + dt * velocity(x_mid, ts[i] + 0.5 * dt)
             else:
                 x = x + dt * velocity(x, ts[i])
             if PASS_HOOK is not None and getattr(PASS_HOOK, "thread", threading.get_ident()) == threading.get_ident():

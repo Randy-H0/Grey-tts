@@ -423,12 +423,12 @@ class LiveEngine:
         return np.clip(y, -0.99, 0.99)
 
     # ------------------------------------------------------------------ the model: one CUDA graph per size
-    def warm_up(self, progress=None):
+    def warm_up(self, progress=None, accent=True):
         """build every graph the stream will need (the history grows by a hop per tick up to HIST frames)."""
         # (accent's graphs too, now: captured later they collided with the transcriber's GPU work -- a capture allows no
         # other work on the card meanwhile)
         sizes = sorted({min(HIST, k * self.hop) for k in range(0, HIST // self.hop + 2)})
-        todo = [(h, acc) for acc in ((False, True) if self.g_tts is not None else (False,)) for h in sizes]
+        todo = [(h, acc) for acc in ((False, True) if accent and self.g_tts is not None else (False,)) for h in sizes]
         with self.lock:
             for i, (h, acc) in enumerate(todo):
                 tp = len(self.pr[0]) + h
@@ -491,9 +491,16 @@ class LiveEngine:
         run = lambda: self._sample(si, tp)  # noqa: E731
         side = torch.cuda.Stream()
         side.wait_stream(torch.cuda.current_stream())
+        # (12-22, you: "starting up the voice clone takes a while": two full runs per size were 2/3 of the start) one sampling
+        # step touches every layer and per-size cache the capture must not create itself; twice the first time only
+        steps = self.steps
         with torch.cuda.stream(side):
-            for _ in range(2):
-                run()
+            try:
+                self.steps = 1
+                for _ in range(1 if self._graphs else 2):
+                    run()
+            finally:
+                self.steps = steps
         torch.cuda.current_stream().wait_stream(side)
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g, pool=self._pool):  # (one memory pool for all sizes: they never run at once)
@@ -616,7 +623,7 @@ class AccentTrack(threading.Thread):
         from . import auto_prompt as AP
         lang = self.lang if self.lang in ("en", "nl", "de", "es", "fr", "pl", "ja", "zh", "ko", "uk") else None
         if AP.USE_FW:
-            segs, _ = AP._fw(self.device).transcribe(x16, language=lang, beam_size=1, word_timestamps=True,
+            segs, _ = AP._fw(self.device).transcribe(x16, language=(lang or "").split("-")[0] or None, beam_size=1, word_timestamps=True,
                                                     condition_on_previous_text=False, vad_filter=False)
             return [(w.start, w.end, w.word.strip()) for sg in segs for w in (sg.words or [])]
         pipe = AP._pipe(self.device)

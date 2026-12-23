@@ -1,0 +1,80 @@
+{
+  "_comment": "Fine-tune settings by amount of new audio (hours, after silence trimming). finetune.py picks one automatically; any key can be overridden with --set key=value. 'mix' keeps the base data in training (big sets: new voices without forgetting the rest); mix_share = fraction of training steps spent on the new data.",
+  "absurd": {
+    "max_hours": 0.08333333333333333,
+    "about": "under 5 min: overfits fast, so snapshots every 250 steps; 1-2 min still works, under 1 min is a gamble",
+    "mix": false,
+    "set": {
+      "lr": 3e-05,
+      "warmup": 100,
+      "batch_patches": 3000,
+      "max_steps": 2500,
+      "ckpt_every": 250,
+      "sample_every": 250,
+      "n_val": 2,
+      "ema": 0.999
+    }
+  },
+  "tiny": {
+    "max_hours": 0.25,
+    "about": "5-15 min, e.g. one person reading for 10 minutes",
+    "mix": false,
+    "set": {
+      "lr": 3e-05,
+      "warmup": 100,
+      "batch_patches": 4000,
+      "max_steps": 3000,
+      "ckpt_every": 500,
+      "sample_every": 500,
+      "n_val": 3,
+      "ema": 0.999
+    }
+  },
+  "small": {
+    "max_hours": 1.0,
+    "about": "15-60 min of one or a few voices",
+    "mix": false,
+    "set": {
+      "lr": 3e-05,
+      "warmup": 200,
+      "batch_patches": 6000,
+      "max_steps": 5000,
+      "ckpt_every": 1000,
+      "sample_every": 1000,
+      "n_val": 4,
+      "ema": 0.999
+    }
+  },
+  "medium": {
+    "max_hours": 5.0,
+    "about": "1-5 h, e.g. a character dataset",
+    "mix": false,
+    "set": {
+      "lr": 5e-05,
+      "warmup": 300,
+      "batch_patches": 12000,
+      "max_steps": 12000,
+      "ckpt_every": 2000,
+      "sample_every": 2000,
+      "n_val": 6,
+      "ema": 0.9995
+    }
+  },
+  "large": {
+    "max_hours": 1000000000.0,
+    "about": "5 h or more, often many voices: trains on base data too so other voices and languages are not forgotten",
+    "mix": true,
+    "mix_share": 0.4,
+    "set": {
+      "lr": 5e-05,
+      "warmup": 500,
+      "batch_patches": 16000,
+      "max_steps": 25000,
+      "ckpt_every": 2500,
+      "sample_every": 2500,
+      "n_val": 8,
+      "ema": 0.9995,
+      "num_workers": 8
+    }
+  }
+}

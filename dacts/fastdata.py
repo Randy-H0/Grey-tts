@@ -124,6 +124,165 @@ def _csr(keys, values):
     return uk, off, v
 
 
+_SCAN_CTX = {}
+
+
+def _scan_init(ctx):
+    global _SCAN_CTX
+    _SCAN_CTX = ctx or {}
+
+
+def _scan_key(root, add_blank, ctx_used):
+    """What one dir's scan depends on: its files, the tokenizer + this scanner's code, add_blank, the context file."""
+    import inspect
+
+    def stamp(f):
+        f = Path(root) / f
+        if not f.exists():
+            return None
+        st = f.stat()
+        return [st.st_size, int(st.st_mtime)]
+    files = ["manifest.jsonl", "speakers.json", "stats.pt", "conditioning.json", "voice_alias.json"] + \
+            [f"shards/{k}_index.json" for k in KINDS]
+    blob = {"v": VERSION, "root": str(root), "files": [stamp(f) for f in files], "blank": add_blank, "ctx": ctx_used,
+            "code": [inspect.getsource(f) for f in (_scan_set, _tok_job, style_tag)] + [(ROOT / f).read_text(encoding="utf-8") for f in CODE]
+            + [sorted(TRAIN_UNUSED), TRI, UNSUPPORTED, KINDS]}
+    return hashlib.sha256(json.dumps(blob, sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+
+def _scan_set_cached(job):
+    """_scan_set with its result kept in data/_cache/sets/<dir>_<key>.pkl (pickle, our own files)."""
+    import pickle
+    root, add_blank, _ = job
+    ctx_used = _SCAN_CTX.get("__stamp__") if _SCAN_CTX else None
+    d = ROOT / "data" / "_cache" / "sets"
+    f = d / f"{Path(root).name}_{_scan_key(root, add_blank, ctx_used)}.pkl"
+    if f.exists():
+        try:
+            with open(f, "rb") as fh:
+                rec = pickle.load(fh)
+            rec["cached"] = True
+            return rec
+        except Exception:
+            pass
+    rec = _scan_set((root, add_blank, _SCAN_CTX))
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        for old in d.glob(f"{Path(root).name}_*.pkl"):
+            old.unlink(missing_ok=True)
+        tmp = f.with_suffix(".part")
+        with open(tmp, "wb") as fh:
+            pickle.dump(rec, fh, protocol=5)
+        tmp.replace(f)
+    except Exception:
+        pass
+    return rec
+
+
+def _scan_set(job):
+    """One data dir -> its columns with LOCAL string tables (speaker / language / voice name / style tag, each in order
+    of first appearance), tokens, shard locations, stats. build() maps the tables to global indices in dir order,
+    which gives exactly the old row-by-row loop's numbering."""
+    import torch
+    root, add_blank, ctx = job
+    ctx = ctx if ctx is not None else _SCAN_CTX
+    t0 = time.time()
+    p = Path(root)
+    logs = []
+    spk = json.loads((p / "speakers.json").read_text())
+    spk_sorted = sorted(spk, key=spk.get)
+    inv = {v: k for k, v in spk.items()}
+    with open(p / "manifest.jsonl", encoding="utf-8") as f:
+        rows = [json.loads(line) for line in f]
+    if (p / "voice_alias.json").exists():
+        alias = json.loads((p / "voice_alias.json").read_text(encoding="utf-8"))
+        for it in rows:
+            if it.get("spk_name") in alias:
+                it["spk_name"] = alias[it["spk_name"]]
+        logs.append(f"{p.name}: voice_alias.json merged {len(alias)} voices into others")
+    n = len(rows)
+    nums = ("root", "speaker", "frames", "lang", "spk", "spk_s", "tag", "notext_s", "prev_s")
+    a = {k: np.zeros(n, np.int32) for k in nums}
+    tv = {k: (np.zeros(n, np.float32), np.zeros(n, np.uint8)) for k in TRI}
+    spk_ix, lang_ix, name_ix, tag_ix = {}, {}, {}, {}
+    ids, texts, prevs, ids_len, texts_len, prevs_len = [], [], [], [], [], []
+    lbs, enh, tok_rows, frames_sum = {}, {}, [], 0
+    for j, it in enumerate(rows):
+        for k in TRAIN_UNUSED:
+            it.pop(k, None)
+        for k in UNSUPPORTED:
+            if it.get(k) is not None:
+                raise Unsupported(f"{p.name}: {k}")
+        a["speaker"][j] = spk_ix.setdefault(it.get("spk_name") or inv[it["speaker"]], len(spk_ix))
+        a["frames"][j] = it["frames"]
+        frames_sum += it["frames"]
+        lg = it.get("lang", Ellipsis)
+        if lg is Ellipsis or lg is None:
+            a["lang"][j] = -1 if lg is Ellipsis else -2
+        else:
+            a["lang"][j] = lang_ix.setdefault(lg, len(lang_ix))
+        if "spk_name" not in it:
+            a["spk_s"][j] = 0
+        elif it["spk_name"] is None:
+            a["spk_s"][j] = 1
+        else:
+            a["spk_s"][j] = 2
+            a["spk"][j] = name_ix.setdefault(it["spk_name"], len(name_ix))
+        a["tag"][j] = tag_ix.setdefault(style_tag(it), len(tag_ix))
+        nt = it.get("notext", Ellipsis)
+        a["notext_s"][j] = 0 if nt is Ellipsis else 1 if nt is None else 2 + bool(nt)
+        for k in TRI:
+            v = it.get(k, Ellipsis)
+            if v is Ellipsis:
+                continue
+            if v is None:
+                tv[k][1][j] = 1
+            else:
+                tv[k][0][j], tv[k][1][j] = float(v), 2
+        pt = it.get("prev_text", Ellipsis)
+        if it["id"] in ctx:
+            pt = ctx[it["id"]]
+        a["prev_s"][j] = 0 if pt is Ellipsis else 1 if pt is None else 2
+        for lst, lens, v in ((prevs, prevs_len, pt if isinstance(pt, str) else ""), (ids, ids_len, it["id"]),
+                             (texts, texts_len, it["text"])):
+            b = (v or "").encode("utf-8")
+            lst.append(b)
+            lens.append(len(b))
+        if str(it["id"]).startswith("enh_") and it.get("enh_ref"):
+            enh[j] = (Path(it.get("enh_src") or "").name, it["enh_ref"])
+        sname = it.get("spk_name")
+        lbs.setdefault(sname, Counter())[it.get("lang", "en")] += 1
+        tok_rows.append(None if nt is not Ellipsis and nt else (it["text"], it.get("lang", "en")))
+    done = _tok_job((add_blank, [r for r in tok_rows if r is not None]))
+    it_done = iter(done)
+    blank = np.asarray([T.BLANK], "<u2").tobytes()
+    toks = [blank if r is None else next(it_done) for r in tok_rows]
+    tok_off = np.zeros(n + 1, np.int64)
+    np.cumsum([len(b) for b in toks], out=tok_off[1:])
+    locs = {}
+    for kind in KINDS:
+        st_, ln_, ex_ = np.full(n, -1, np.int64), np.zeros(n, np.int64), np.full(n, np.nan, np.float32)
+        f = p / "shards" / f"{kind}_index.json"
+        if f.exists():
+            idx = json.loads(f.read_text(encoding="utf-8"))
+            for j, it in enumerate(rows):
+                loc = idx.get(it["id"])
+                if loc is not None:
+                    st_[j], ln_[j] = loc[0], loc[1]
+                    if len(loc) > 2:
+                        ex_[j] = loc[2]
+            del idx
+        locs[kind] = (st_, ln_, ex_)
+    cpath = p / "conditioning.json"
+    return {"root": str(p), "n": n, "spk_sorted": spk_sorted, "logs": logs, "a": a, "tv": tv,
+            "spk_tab": list(spk_ix), "lang_tab": list(lang_ix), "name_tab": list(name_ix), "tag_tab": list(tag_ix),
+            "ids": b"".join(ids), "ids_len": ids_len, "texts": b"".join(texts), "texts_len": texts_len,
+            "prevs": b"".join(prevs), "prevs_len": prevs_len, "enh": enh, "langs_by_spk": list(lbs.items()),
+            "tok": b"".join(toks), "tok_off": tok_off, "locs": locs, "stats": torch.load(p / "stats.pt"),
+            "frames_sum": frames_sum, "cond": json.loads(cpath.read_text()) if cpath.exists() else {},
+            "secs": time.time() - t0}
+
+
 def build(paths, cfg, base_speakers, context, out, workers=3, log=print):
     import torch
     from multiprocessing import Pool
@@ -143,6 +302,8 @@ def build(paths, cfg, base_speakers, context, out, workers=3, log=print):
         for line in open(context, encoding="utf-8"):
             c = json.loads(line)
             ctx[c["id"]] = c.get("prev_text")
+        _cs = Path(context).stat()
+        ctx["__stamp__"] = [str(context), _cs.st_size, int(_cs.st_mtime)]  # (the per-dir scan cache's key; no clip has this id)
     speakers = dict(base_speakers or {})
     roots, langs, tags, spk_names = [], [], [], []
     lang_ix, tag_ix, spkname_ix = {}, {}, {}
@@ -152,108 +313,69 @@ def build(paths, cfg, base_speakers, context, out, workers=3, log=print):
     locs = {k: ([], [], []) for k in KINDS}
     tokens, parts, conds, langs_by_spk = [], [], [], {}
     enh_refs = {}  # (12-04 v18enh2) teacher clip -> (enh_src dir name, enh_ref id): its own reference
-    pool = Pool(workers) if workers > 1 else None
-    for p in map(Path, paths):
-        t0 = time.time()
-        spk = json.loads((p / "speakers.json").read_text())
-        for name in sorted(spk, key=spk.get):
+    # (12-05, you: "Faster training. Every time we wait half an hour for it to even start") each data dir is read and
+    # tokenized by _scan_set in its own worker process (was: one dir at a time, ~17 of the 22 min), and its result is
+    # kept in data/_cache/sets/ keyed by the dir's files + this code: a rebuild redoes only the dirs that changed. The
+    # merge below assigns every global index in the same order as the old row-by-row loop (FASTDATA_SETSCAN=0: old loop)
+    import os as _os
+    if _os.environ.get("FASTDATA_SETSCAN", "1") == "0":
+        recs = (_scan_set((str(p), add_blank, ctx)) for p in map(Path, paths))
+        pool = None
+    else:
+        pool = Pool(workers, initializer=_scan_init, initargs=(ctx,)) if workers > 1 else None
+        jobs = [(str(p), add_blank, None) for p in map(Path, paths)]
+        if pool is None:
+            _scan_init(ctx)
+        recs = pool.imap(_scan_set_cached, jobs) if pool else map(_scan_set_cached, jobs)
+    for rec in recs:
+        for name in rec["spk_sorted"]:
             speakers.setdefault(name, len(speakers))
-        inv = {v: k for k, v in spk.items()}
-        root = str(p)
         rid = len(roots)
-        roots.append(root)
-        with open(p / "manifest.jsonl", encoding="utf-8") as f:
-            rows = [json.loads(line) for line in f]  # one dir at a time (<= ~372k rows)
-        if (p / "voice_alias.json").exists():  # (11-22) tools/merge_voices.py: one name per real person (video ids -> presenter)
-            alias = json.loads((p / "voice_alias.json").read_text(encoding="utf-8"))
-            for it in rows:
-                if it.get("spk_name") in alias:
-                    it["spk_name"] = alias[it["spk_name"]]
-            log(f"{p.name}: voice_alias.json merged {len(alias)} voices into others")
-        n = len(rows)
-        a = {k: np.zeros(n, np.int32) for k in num}
-        tv = {k: (np.zeros(n, np.float32), np.zeros(n, np.uint8)) for k in TRI}
-        tok_rows, frames_sum = [], 0
-        for j, it in enumerate(rows):
-            for k in TRAIN_UNUSED:
-                it.pop(k, None)
-            for k in UNSUPPORTED:
-                if it.get(k) is not None:
-                    raise Unsupported(f"{p.name}: {k}")
-            a["speaker"][j] = speakers.setdefault(it.get("spk_name") or inv[it["speaker"]], len(speakers))  # (setdefault: a
-            # voice_alias.json leader can live in a set read later)
-            a["root"][j] = rid
-            a["frames"][j] = it["frames"]
-            frames_sum += it["frames"]
-            lg = it.get("lang", Ellipsis)
-            if lg is Ellipsis or lg is None:
-                a["lang"][j] = -1 if lg is Ellipsis else -2
-            else:
-                a["lang"][j] = lang_ix.setdefault(lg, len(lang_ix))
-            if "spk_name" not in it:
-                a["spk_s"][j] = 0
-            elif it["spk_name"] is None:
-                a["spk_s"][j] = 1
-            else:
-                a["spk_s"][j] = 2
-                s = it["spk_name"]
-                if s not in spkname_ix:
-                    spkname_ix[s] = len(spkname_ix)
-                    spk_tab.add(s)
-                a["spk"][j] = spkname_ix[s]
-            a["tag"][j] = tag_ix.setdefault(style_tag(it), len(tag_ix))
-            nt = it.get("notext", Ellipsis)
-            a["notext_s"][j] = 0 if nt is Ellipsis else 1 if nt is None else 2 + bool(nt)
-            for k in TRI:
-                v = it.get(k, Ellipsis)
-                if v is Ellipsis:
-                    continue
-                if v is None:
-                    tv[k][1][j] = 1
-                else:
-                    tv[k][0][j], tv[k][1][j] = float(v), 2
-            pt = it.get("prev_text", Ellipsis)  # manifest prev_text, then the context file (train.py: "if c")
-            if it["id"] in ctx:
-                pt = ctx[it["id"]]
-            a["prev_s"][j] = 0 if pt is Ellipsis else 1 if pt is None else 2
-            prevs.add(pt if isinstance(pt, str) else "")
-            if str(it["id"]).startswith("enh_") and it.get("enh_ref"):
-                enh_refs[len(ids.lens)] = (Path(it.get("enh_src") or "").name, it["enh_ref"])
-            ids.add(it["id"])
-            texts.add(it["text"])
-            sname = it.get("spk_name")
-            langs_by_spk.setdefault(sname, Counter())[it.get("lang", "en")] += 1  # train.py: speaker_langs
-            tok_rows.append(None if nt is not Ellipsis and nt else (it["text"], it.get("lang", "en")))
-        # tokens (the slow part: Japanese ~3 ms a line), in worker processes
-        todo = [r for r in tok_rows if r is not None]
-        chunks = [(add_blank, todo[i:i + 2000]) for i in range(0, len(todo), 2000)]
-        done = [b for part in (pool.imap(_tok_job, chunks) if pool else map(_tok_job, chunks)) for b in part]
-        it_done = iter(done)
-        tokens += [np.asarray([T.BLANK], "<u2").tobytes() if r is None else next(it_done) for r in tok_rows]
+        roots.append(rec["root"])
+        for m in rec["logs"]:
+            log(m)
+        n = rec["n"]
+        g_spk = np.asarray([speakers.setdefault(x, len(speakers)) for x in rec["spk_tab"]], np.int32)
+        g_lang = np.asarray([lang_ix.setdefault(x, len(lang_ix)) for x in rec["lang_tab"]], np.int32)
+        g_name = []
+        for x in rec["name_tab"]:
+            if x not in spkname_ix:
+                spkname_ix[x] = len(spkname_ix)
+                spk_tab.add(x)
+            g_name.append(spkname_ix[x])
+        g_name = np.asarray(g_name, np.int32)
+        g_tag = np.asarray([tag_ix.setdefault(x, len(tag_ix)) for x in rec["tag_tab"]], np.int32)
+        a = rec["a"]
+        a["speaker"] = g_spk[a["speaker"]] if n else a["speaker"]
+        a["root"][:] = rid
+        a["lang"] = np.where(a["lang"] >= 0, g_lang[np.maximum(a["lang"], 0)] if len(g_lang) else 0, a["lang"]).astype(np.int32)
+        a["spk"] = np.where(a["spk_s"] == 2, g_name[a["spk"]] if len(g_name) else 0, 0).astype(np.int32)
+        a["tag"] = g_tag[a["tag"]] if n else a["tag"]
+        base_row = len(ids.lens)
+        for j, v in rec["enh"].items():
+            enh_refs[base_row + j] = v
+        for sname, cnt in rec["langs_by_spk"]:
+            langs_by_spk.setdefault(sname, Counter()).update(cnt)
+        for blob, lens, col_ in ((rec["ids"], rec["ids_len"], ids), (rec["texts"], rec["texts_len"], texts),
+                                 (rec["prevs"], rec["prevs_len"], prevs)):
+            o_ = np.zeros(len(lens) + 1, np.int64)
+            np.cumsum(np.asarray(lens, np.int64), out=o_[1:])
+            mv, ol = memoryview(blob), o_.tolist()
+            col_.parts.extend(bytes(mv[ol[j]:ol[j + 1]]) for j in range(len(lens)))  # (one part per row: build reads texts.parts[i])
+            col_.lens.extend(lens)
+        tokens += [rec["tok"][o:o_e] for o, o_e in zip(rec["tok_off"][:-1].tolist(), rec["tok_off"][1:].tolist())]
         for k in num:
             num[k].append(a[k])
         for k in TRI:
-            tri[k][0].append(tv[k][0])
-            tri[k][1].append(tv[k][1])
-        for kind in KINDS:  # where each clip's latents sit in the dir's shard files
-            st_, ln_, ex_ = np.full(n, -1, np.int64), np.zeros(n, np.int64), np.full(n, np.nan, np.float32)
-            f = p / "shards" / f"{kind}_index.json"
-            if f.exists():
-                idx = json.loads(f.read_text(encoding="utf-8"))
-                for j, it in enumerate(rows):
-                    loc = idx.get(it["id"])
-                    if loc is not None:
-                        st_[j], ln_[j] = loc[0], loc[1]
-                        if len(loc) > 2:
-                            ex_[j] = loc[2]
-                del idx
-            for arr, x in zip(locs[kind], (st_, ln_, ex_)):
+            tri[k][0].append(rec["tv"][k][0])
+            tri[k][1].append(rec["tv"][k][1])
+        for kind in KINDS:
+            for arr, x in zip(locs[kind], rec["locs"][kind]):
                 arr.append(x)
-        parts.append((torch.load(p / "stats.pt"), frames_sum))
-        cpath = p / "conditioning.json"
-        conds.append(json.loads(cpath.read_text()) if cpath.exists() else {})
-        log(f"  {p.name}: {n} clips ({time.time() - t0:.0f} s)")
-        del rows, tok_rows, done
+        parts.append((rec["stats"], rec["frames_sum"]))
+        conds.append(rec["cond"])
+        log(f"  {Path(rec['root']).name}: {n} clips ({rec['secs']:.0f} s{', saved' if rec.get('cached') else ''})")
+        del rec
     if pool:
         pool.close()
     # ---- columns
@@ -826,9 +948,61 @@ def parallel_plans(ds, n, rnd, workers=None):
 
 
 class FastPlannedBatchSampler(PlannedBatchSampler):
-    """PlannedBatchSampler with the row lengths read from the cache."""
+    """PlannedBatchSampler with the row lengths read from the cache.
+    (12-05, you: "Faster training. Every time we wait half an hour for it to even start") A seeded lap's plan is saved
+    next to the data cache (plans/<key>.npz) and read back at the next start: the same plan, in seconds instead of
+    5-6 minutes. The key covers the data cache, seed, lap, batch size, the prompt-planning settings and this code.
+    PLAN_CACHE=0 -> always build."""
+
+    def _plan_key(self):
+        import hashlib
+        import inspect
+        cf = {k: v for k, v in sorted(vars(self.ds.cfg).items()) if k.startswith(("cross", "plan", "patch", "upsampled"))}
+        src = inspect.getsource(FastPlannedBatchSampler._build) + inspect.getsource(parallel_plans) + inspect.getsource(type(self.ds).plan_cross)
+        h = hashlib.sha1(json.dumps([Path(self.ds.cache_dir).name, self.seed, self.lap, self.max_tokens, self.margin, self.shuffle,
+                                     self.longest_first, cf, src], default=str).encode()).hexdigest()[:16]
+        return Path(self.ds.cache_dir) / "plans" / f"lap{self.lap}_{h}.npz"
 
     def _make(self):
+        import os
+        if self.seed is None or os.environ.get("PLAN_CACHE", "1") == "0" or not hasattr(self.ds, "cache_dir"):
+            return self._build()
+        f = self._plan_key()
+        if f.exists():
+            try:
+                t = time.time()
+                z = np.load(f)
+                rows, boff, plen, poff, prow = (z[k] for k in ("rows", "boff", "plen", "poff", "prow"))
+                pr = prow.tolist()
+                pl, po = plen.tolist(), poff.tolist()
+                plans = [None if pl[j] < 0 else (tuple(pr[po[j]:po[j + 1]]), pl[j]) for j in range(len(pl))]
+                r, bo = rows.tolist(), boff.tolist()
+                batches = [list(zip(r[bo[b]:bo[b + 1]], plans[bo[b]:bo[b + 1]])) for b in range(len(bo) - 1)]
+                print(f"fast data: batch plan read from {f.name} ({time.time() - t:.0f} s)", flush=True)
+                return batches
+            except Exception as e:  # (a bad file: build again)
+                print(f"fast data: saved plan {f.name} unreadable ({e}), building", flush=True)
+        batches = self._build()
+        try:
+            flat = [x for b in batches for x in b]
+            boff = np.zeros(len(batches) + 1, np.int64)
+            np.cumsum([len(b) for b in batches], out=boff[1:])
+            plen = np.asarray([-1 if p is None else int(p[1]) for _, p in flat], np.int32)
+            poff = np.zeros(len(flat) + 1, np.int64)
+            np.cumsum([0 if p is None else len(p[0]) for _, p in flat], out=poff[1:])
+            prow = np.fromiter((k for _, p in flat if p is not None for k in p[0]), np.int64, int(poff[-1]))
+            f.parent.mkdir(exist_ok=True)
+            tmp = f.with_suffix(".part.npz")
+            np.savez(tmp, rows=np.asarray([i for i, _ in flat], np.int64), boff=boff, plen=plen, poff=poff, prow=prow)
+            os.replace(tmp, f)
+            for old in f.parent.glob("lap*.npz"):  # keep the newest few
+                if old != f and len(list(f.parent.glob("lap*.npz"))) > 4:
+                    old.unlink(missing_ok=True)
+        except Exception as e:
+            print(f"fast data: could not save the batch plan ({e})", flush=True)
+        return batches
+
+    def _build(self):
         ds, rnd = self.ds, self.rnd
         n = len(ds.items)
         plans = parallel_plans(ds, n, rnd)
@@ -880,7 +1054,9 @@ def prepare(paths, cfg, base_speakers, context, build_if_missing=True, log=print
             return None
         log(f"fast data: building the cache once -> {d}")
         try:
-            build(paths, cfg, base_speakers, context, d, log=log)
+            import os as _os  # (12-05) the per-dir scans in parallel at a start too (it used build's default of 3)
+            build(paths, cfg, base_speakers, context, d, log=log,
+                  workers=int(_os.environ.get("FASTDATA_WORKERS", max(3, min(12, (_os.cpu_count() or 4) - 6)))))
         except Unsupported as e:
             log(f"fast data: not for this data ({e}); using the normal loader")
             return None

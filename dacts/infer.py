@@ -127,7 +127,8 @@ class Synthesizer:
             raise FileNotFoundError(f"{Path(path).name} is a voice for {ck['adapter_of']}, which isn't installed")
         base = torch.load(bp, map_location="cpu", weights_only=False)
         sd = dict(base.get("ema") or base["model"])
-        sd = LORA.merge_sd({**sd, **ck["lora"]}, ck["lora_alpha"] / ck["lora_rank"])
+        # (12-04, the Solver's LoRA plan fix 1) "strength": the adapters folded in at that share (0 = the base model)
+        sd = LORA.merge_sd({**sd, **ck["lora"]}, ck["lora_alpha"] / ck["lora_rank"] * float(ck.get("strength", 1.0)))
         W = sd["global_cond.spk.weight"]
         names = list(ck["voices"])
         speakers = dict(base.get("speakers") or {})
@@ -142,8 +143,15 @@ class Synthesizer:
             speakers[n] = i
         sd["global_cond.spk.weight"] = W
         cfg = {**base["cfg"], "n_speakers": W.shape[0], "only_speakers": ",".join(names), "lora_rank": 0}
+        extra = dict(base.get("extra_langs") or {})
+        if ck.get("extra_langs"):  # (12-21) a LoRA that added a language: its grown language / letter tables replace the base's
+            for k, v in (ck.get("grown") or {}).items():
+                sd[k] = v
+            cfg["n_langs"] = int(ck.get("n_langs") or cfg.get("n_langs", 8))
+            extra.update(ck["extra_langs"])
         return {**base, "model": sd, "ema": sd, "cfg": cfg, "speakers": speakers, "name": ck.get("name"), "step": ck.get("step"),
-                "speaker_langs": {**(base.get("speaker_langs") or {}), **(ck.get("speaker_langs") or {})}}
+                "speaker_langs": {**(base.get("speaker_langs") or {}), **(ck.get("speaker_langs") or {})},
+                **({"extra_langs": extra} if extra else {})}
 
     @classmethod
     def from_checkpoint(cls, path, device="cuda", use_ema=True, compile=False, fast=False):
@@ -151,6 +159,7 @@ class Synthesizer:
         ck = torch.load(path, map_location="cpu", weights_only=False)
         if "adapter_of" in ck:
             ck = cls.resolve_adapter(ck, path)
+        T.activate_langs(ck.get("extra_langs"))  # (12-21) languages added with dacts/add_lang.py
         cfg = Config.from_dict(ck["cfg"])
         if "use_speed" not in ck["cfg"]:  # checkpoints from before the speed control
             cfg.use_speed = False
@@ -174,6 +183,7 @@ class Synthesizer:
             synth.text_lm.enable_fast()
         synth.speakers = ck.get("speakers", {})
         synth.speaker_langs = ck.get("speaker_langs", {})
+        synth.extra_langs = ck.get("extra_langs") or {}
         vlp = Path(path).with_suffix(".voicelang.npz")  # the language subspace of this model's voice table (optional)
         synth.voice_lang = None
         if vlp.exists():
@@ -883,7 +893,7 @@ class Synthesizer:
     ROWS_MODEL_KW = {"length_scale", "steps", "guidance", "temperature", "dur_temperature", "sway", "solver", "cfg_until",
                      "cfg_from", "label_guidance", "whisper_guidance", "band_guidance", "lang_guidance", "prompt_guidance",
                      "prompt_guidance_until", "prompt_guidance_from", "anti_voice", "apg", "schedule", "short_fix",
-                     "np_drop_pe", "guid_w"}
+                     "np_drop_pe", "guid_w", "guide_reuse", "cfg_rescale"}
 
     @torch.no_grad()
     def render_rows(self, rows, style=0.5, volume="typical", speed=0.5, lang="auto", mastering=True, mood=None,
@@ -909,7 +919,8 @@ class Synthesizer:
         nl = T.langs_of(getattr(self.model.cfg, "n_langs", 8))
         nv = self.model.encoder.emb.weight.shape[0]
         vocab = self.model.encoder.emb.num_embeddings
-        inv = {v: k for k, v in self.speakers.items()}
+        inv = None  # (12-08 Solver sweep) slot -> name, built only for a row that gives its voice as a number: turning all
+        # ~570k voices around on every call took ~40 ms, with the GPU lock held (the site's rows name their voices)
         sl = getattr(self, "speaker_langs", {}) or {}
         gq = getattr(self.model.global_cond, "lang_Q", None)
         if getattr(self.model.global_cond, "lang_mean", None) is not None and gq is not None and bool(gq.abs().sum() > 0):
@@ -920,7 +931,12 @@ class Synthesizer:
         lang_given = None
         for r in rows:
             speaker = r.get("speaker")
-            spk_name = speaker if isinstance(speaker, str) else inv.get(speaker)
+            if isinstance(speaker, str) or speaker is None:
+                spk_name = speaker
+            else:
+                if inv is None:
+                    inv = {v: k for k, v in self.speakers.items()}
+                spk_name = inv.get(speaker)
             if isinstance(speaker, str):
                 speaker = self.speakers[speaker] if speaker in self.speakers else int(speaker)
             prompt = r.get("prompt")

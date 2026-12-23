@@ -222,13 +222,93 @@ _JA_ONLY = set("々図渋駅気円売読楽広県鉄済対戦労歩黒絵経変�
 
 
 def langs_of(n_langs: int) -> set:
-    """The languages a model with cfg.n_langs language slots was trained on (8: no fr / ko; 9: + fr, ko; 10: + uk)."""
+    """The languages a model with cfg.n_langs language slots was trained on (8: no fr / ko; 9: + fr, ko; 10: + uk;
+    + any added language whose slot it has: EXTRA_LANGS)."""
     out = {"en", "ja", "es", "nl", "pl", "zh", "de"}
     if n_langs >= 9:
         out |= {"fr", "ko"}
     if n_langs >= 10:
         out |= {"uk"}
-    return out
+    return out | {c for c, m in EXTRA_LANGS.items() if m["id"] < n_langs}
+
+
+# ---------------------------------------------------------------- added languages (12-21, you: "grey studio (training)
+# should have an option to add new languages in lora or training"; first ask: Portuguese)
+# A model grown by tools/add_language.py carries ck["extra_langs"] = {code: {"id", "name", "like", "letters": {char: id}}}:
+# its own language slot (started from the `like` language's) and any letters Grey's alphabet lacked (each started from
+# its plain letter). Loaders call register_langs(ck["extra_langs"]); the data tools (no model loaded) read the same
+# table from the file in env GREY_EXTRA_LANGS. Text of an added language: normalize_extra (no hand-written rules).
+EXTRA_LANGS: dict = {}
+_EXTRA_VOWELS: set = set()
+
+
+def activate_langs(extra) -> list:
+    """The languages of the model that speaks NOW, instead of the previous model's: two models can teach different
+    languages (or the same one with other letters) in the same slots."""
+    for code, m in list(EXTRA_LANGS.items()):
+        LANGS.pop(code, None)
+        for ch, j in m["letters"].items():
+            _VOCAB.pop(ch, None)
+            _INV.pop(j, None)
+    _VOWEL_CHARS.difference_update(_EXTRA_VOWELS)
+    _EXTRA_VOWELS.clear()
+    EXTRA_LANGS.clear()
+    return register_langs(extra)
+
+
+def register_langs(extra) -> list:
+    """Make added languages known (LANGS, the alphabet). A code already known with another slot is an error."""
+    added = []
+    for code, m in (extra or {}).items():
+        i = int(m["id"])
+        if code in LANGS and LANGS[code] != i:
+            raise ValueError(f"language '{code}' is slot {LANGS[code]} here but slot {i} in this model")
+        for ch, j in (m.get("letters") or {}).items():
+            j = int(j)
+            if ch in _VOCAB and _VOCAB[ch] != j:
+                raise ValueError(f"letter '{ch}' is token {_VOCAB[ch]} here but token {j} in this model")
+            _VOCAB[ch] = j
+            _INV[j] = ch
+            if ch not in _VOWEL_CHARS and unicodedata.normalize("NFKD", ch)[:1] in _VOWEL_CHARS:
+                _VOWEL_CHARS.add(ch)
+                _EXTRA_VOWELS.add(ch)
+        LANGS[code] = i
+        EXTRA_LANGS[code] = {"id": i, "name": m.get("name", code), "like": m.get("like", "en"),
+                             "letters": {k: int(v) for k, v in (m.get("letters") or {}).items()}}
+        added.append(code)
+    return added
+
+
+def whisper_lang(lang):
+    """The language Whisper knows a code by: Grey can learn varieties apart (pt-br / pt-pt, 12-23, you: "add Brazilian
+    and normal Portuguese"), Whisper has one Portuguese."""
+    return lang.split("-")[0] if isinstance(lang, str) else lang
+
+
+def normalize_extra(text: str, lang: str) -> str:
+    """An added language: quotes / dashes plain, numbers in words (num2words in that language, else its `like`
+    language, else English), lower case; letters the model has stay, others lose their accent (é -> e), the rest goes."""
+    like = EXTRA_LANGS.get(lang, {}).get("like", "en")
+    for a, b in _REPLACE.items():
+        text = text.replace(a, b)
+
+    def num(m):
+        for lg in (lang, like, "en"):
+            try:
+                return " " + _say_num(m.group(0), lg) + " "
+            except Exception:  # noqa: BLE001  (num2words has no such language)
+                continue
+        return m.group(0)
+    text = re.sub(r"\d+", num, text)
+    out = []
+    for c in unicodedata.normalize("NFC", text).lower():
+        if c in _VOCAB or c.isspace():
+            out.append(c)
+        else:
+            b = "".join(x for x in unicodedata.normalize("NFKD", c) if not unicodedata.combining(x))
+            # a letter the model lacks (no plain form either) is dropped: a space would split the word in two
+            out.append(b if b and all(x in _VOCAB for x in b) else ("" if c.isalpha() or unicodedata.combining(c) else " "))
+    return re.sub(r"\s+", " ", "".join(out)).strip()
 
 
 def _words(text: str):
@@ -347,6 +427,24 @@ def detect_lang(text: str, allowed=None, prefer=None) -> str:
                 return "en"
             if prefer in sc and got in sc and sc[got] - sc[prefer] <= SHORT_MARGIN:
                 return prefer
+    return _taught(text, got, allowed)
+
+
+_LATIN_EU = {"es", "fr", "nl", "pl", "de"}
+
+
+def _taught(text: str, got: str, allowed) -> str:
+    """The detector doesn't know an added language: it takes Portuguese for Spanish (or French, on a short line). On a model
+    that was taught one, a line in its letters, or in the language / family it started from, is that language; English,
+    Japanese, Chinese ... stay what they are."""
+    for code, m in EXTRA_LANGS.items():
+        if code not in allowed:
+            continue
+        low = unicodedata.normalize("NFC", text).lower()
+        if any(c in low for c in m["letters"]):
+            return code
+        if got != "en" and (got == m["like"] or (got in _LATIN_EU and m["like"] in _LATIN_EU)):
+            return code
     return got
 
 # ---------------------------------------------------------------- Spanish
@@ -600,6 +698,7 @@ def _pl_cases(text: str) -> str:
 def _say_num(digits: str, lang: str) -> str:
     """A number in words; a run too long for num2words (data has strings of 100+ digits) digit by digit."""
     from num2words import num2words
+    lang = {"pt-br": "pt_BR", "pt-pt": "pt"}.get(lang, lang)  # (varieties of one language: whisper_lang)
     if len(digits) > 15:
         return " ".join(num2words(int(d), lang=lang) for d in digits[:40])
     return num2words(int(digits), lang=lang)
@@ -723,6 +822,8 @@ def to_symbols(text: str, lang: str = "en") -> str:
     # (you 2026-11-16 "please get those fixed"): numbers, money, times, dates, ranges and phone numbers the way each
     # language says them, before the language's own normalizer (dacts/numerals.py)
     from .numerals import prenum
+    if lang in EXTRA_LANGS:  # (an added language: its own plain reading; prenum's rules are per known language)
+        return normalize_extra(text, lang)
     s = _to_symbols(prenum(text, lang if lang in LANGS else "en"), lang)
     # a symbol the model has no token for, between two letters, would be dropped and glue the words ("km/h" -> "kmh",
     # "3/4" -> "dreivier"): it becomes a space instead (2026-11-16, the Solver's text audit)
@@ -904,3 +1005,16 @@ def encode_marked(text: str, add_blank: bool = True, lang: str = "en"):
         b = out_v[k + 1] if k + 1 < len(out_v) else None
         out_v[k] = a if a is not None and a == b else None
     return out_i, out_v
+
+
+def _env_langs():
+    """The data tools' copy of a job's added languages (no model loaded there): env GREY_EXTRA_LANGS = a JSON file."""
+    import json
+    import os
+    f = os.environ.get("GREY_EXTRA_LANGS")
+    if f and os.path.exists(f):
+        with open(f, encoding="utf-8") as fh:
+            register_langs(json.load(fh))
+
+
+_env_langs()

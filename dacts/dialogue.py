@@ -117,7 +117,12 @@ def dialogue_forward(dec, x_t, t, cond, mask, G, g=None, ctx=None, ref=None, kno
             h = h + dec.skip_up[k](dec.skip_down[k](dec.skip_norm[k](saved[n - 1 - i])))
         h = blk(h, mask, rot, c, None)
         if ref is not None and dec.ref_x is not None and (i + 1) % dec.ref_every == 0 and i // dec.ref_every < len(dec.ref_x):
-            h = dec.ref_x[i // dec.ref_every](h, ref[0], ref[1], ref[2])
+            if getattr(dec, "ref_f", None) is not None:  # (12-09 ref_frames, as FlowDecoder.forward)
+                T0 = dec.ref_tok
+                h = dec.ref_x[i // dec.ref_every](h, ref[0][:, :T0], ref[1][:, :T0], ref[2])
+                h = dec.ref_f[i // dec.ref_every](h, ref[0], ref[1], ref[2])
+            else:
+                h = dec.ref_x[i // dec.ref_every](h, ref[0], ref[1], ref[2])
         elif ref is not None and dec.ref_x2 is not None and dec.ref_x2_idx[i] >= 0:
             h = dec.ref_x2[dec.ref_x2_idx[i]](h, ref[0], ref[1], ref[2])
         if px is not None and G > 1 and (i + 1) % every == 0 and i // every < len(px):

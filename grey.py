@@ -36,6 +36,10 @@ def load(args):
     path = pick_model(args.model)
     print(f"loading {path.name} on {dev}...", flush=True)
     s = Synthesizer.from_checkpoint(path, device=dev)
+    try:  # (trained voices carry a clip of their own audio: served as trained voice + clip, like the website does)
+        s.voice_clips = torch.load(path, map_location="cpu", weights_only=False, mmap=True).get("voice_clips") or {}
+    except Exception:  # noqa: BLE001
+        s.voice_clips = {}
     lib = MODELS / "library_voices.pt"  # (the made-up voices: Lena, Jonas, Daan -- rows made for each model file)
     if lib.exists():
         d = torch.load(lib, map_location="cpu", weights_only=True)
@@ -69,6 +73,9 @@ def cmd_speak(a):
     s, dev = load(a)
     prompt = reference(s, dev, a.ref, a.ref_text, None if a.lang == "auto" else a.lang) if a.ref else None
     speaker = "ref" if a.ref else (a.voice if a.voice else None)
+    clip = getattr(s, "voice_clips", {}).get(speaker) if speaker and not a.ref else None
+    if clip is not None:  # a voice trained into this model: its own row + its clip (closer than either alone)
+        prompt = {"latents": clip["latents"].float(), "text": clip["text"], "lang": clip.get("lang") or "en"}
     if a.seed is not None:
         torch.manual_seed(a.seed)
     kw = dict(lang=a.lang, steps=a.steps, guidance=a.guidance, temperature=a.temperature, prompt=prompt)
@@ -79,7 +86,7 @@ def cmd_speak(a):
     if prompt is not None and not a.no_experimental:  # Experimental cloning: no guidance on the noisiest steps + anti-voice
         kw.update(cfg_from=0.2, anti_voice=1.0)
     w = s(a.text, speaker=speaker, **kw)[0]
-    if prompt is not None and not a.no_enhance and getattr(s.model, "vtv_in", None) is not None:
+    if prompt is not None and a.ref and not a.no_enhance and getattr(s.model, "vtv_in", None) is not None:
         # Enhance voice: the take through voice to voice once more, toward the recording (Seed-TTS EN voice match 0.65 -> 0.68)
         import dacts.text as T
         lang = a.lang if a.lang != "auto" else T.detect_lang(a.text)

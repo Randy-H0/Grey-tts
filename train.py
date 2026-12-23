@@ -121,6 +121,8 @@ def opt_groups(model, cfg):
         prefixes += ("ref_enc.", "decoder.ref_x.")
     if getattr(model, "vtv_exact", None) is not None:  # the exact-pitch mode input (2026-10-31): new too
         prefixes += ("vtv_exact",)
+    if not getattr(cfg, "auto_new", True):  # (12-06 V20b, Solver) only the parts named in new_params get new_lr_mult (the
+        prefixes = tuple(x for x in getattr(cfg, "new_params", "").split(",") if x)  # automatic adds put v18.5's ref_enc / prompt_lab at 50x)
     if prefixes and getattr(cfg, "new_lr_mult", 1.0) != 1.0:  # parameters a grow added: their own learning rate
         names = {id(p): n for n, p in model.named_parameters()}
         for g_ in list(groups):
@@ -129,6 +131,14 @@ def opt_groups(model, cfg):
                 g_["params"] = [p for p in g_["params"] if not names[id(p)].startswith(prefixes)]
                 groups.append({**{k: v for k, v in g_.items() if k != "params"}, "params": new,
                                "lr": g_.get("lr", cfg.lr) * cfg.new_lr_mult})
+    flm = getattr(cfg, "ref_f_lr_mult", 1.0)
+    if flm != 1.0 and getattr(model.decoder, "ref_f", None) is not None:  # (12-09 ref_frames) the zero-init frame look-ups
+        names_ = {id(p): n for n, p in model.named_parameters()}
+        fp = [p for p in model.parameters() if names_[id(p)].startswith(("decoder.ref_f.", "ref_enc.out_f."))]
+        fid = set(id(p) for p in fp)
+        for g_ in groups:
+            g_["params"] = [p for p in g_["params"] if id(p) not in fid]
+        groups.append({"params": fp, "weight_decay": 0.01, "lr": cfg.lr * flm})
     rlm = getattr(cfg, "rhythm_lr_mult", 1.0)
     if rlm != 1.0 and getattr(model, "rhythm", None) is not None:  # Swift-RM inside (cfg.swift_rm): its own learning rate
         rp = set(id(p) for p in model.rhythm.parameters())
@@ -150,6 +160,21 @@ def opt_groups(model, cfg):
         for g_ in groups:
             g_["params"] = [p for p in g_["params"] if id(p) not in ids]
         groups.append({"params": lp, "weight_decay": 0.0, "lr": cfg.lr * llm})
+    sf_ = getattr(model.decoder, "step_flag", None)
+    if sf_ is not None:  # (12-11 v18sd) the step flag: its own rate (cfg.step_flag_lr), no decay; LAST but one (shell_lr_mult after)
+        for g_ in groups:
+            g_["params"] = [p for p in g_["params"] if p is not sf_]
+        groups.append({"params": [sf_], "weight_decay": 0.0, "lr": cfg.step_flag_lr})
+    slm = getattr(cfg, "shell_lr_mult", 1.0)  # (12-06 V20b push) the copied outer decoder blocks: their own rate, so
+    if slm != 1.0:                             # they can adapt around the core's 4-frame squeeze (probe: fwd_probe_150k)
+        names = {id(p): n for n, p in model.named_parameters()}
+        for g_ in list(groups):
+            if g_.get("lr", cfg.lr) != cfg.lr:  # (new parts / voice table / language keep their own rates; LAST, for the resume's lr copy by position)
+                continue
+            sh = [p for p in g_["params"] if names[id(p)].startswith("decoder.")]
+            if sh:
+                g_["params"] = [p for p in g_["params"] if not names[id(p)].startswith("decoder.")]
+                groups.append({**{k: v for k, v in g_.items() if k != "params"}, "params": sh, "lr": cfg.lr * slm})
     return decay, no_decay, groups
 
 
@@ -170,7 +195,8 @@ def load_optimizer_by_name(opt, ck, model, missing):
     n_old = sum(len(g["params"]) for g in ck["opt"]["param_groups"])
     n_new = sum(len(g["params"]) for g in opt.param_groups)
     removed = set(ck["model"]) - set(model.state_dict())
-    if not missing and not removed and len(opt.param_groups) == len(ck["opt"]["param_groups"]) and n_old == n_new:
+    same_sizes = [len(g["params"]) for g in opt.param_groups] == [len(g["params"]) for g in ck["opt"]["param_groups"]]
+    if not missing and not removed and len(opt.param_groups) == len(ck["opt"]["param_groups"]) and n_old == n_new and same_sizes:
         opt.load_state_dict(ck["opt"])
         return
     # the old optimizer indexed its params in ITS group order: the same groups as this optimizer (e.g. the speaker table
@@ -180,7 +206,7 @@ def load_optimizer_by_name(opt, ck, model, missing):
     for g_ in opt.param_groups:  # (12-02) the voice table's 1-number stand-in (cfg.row_adam_table) holds the table's slot:
         for p in g_["params"]:   # it goes by the table's name, as ckpt_param_order() names that slot in the checkpoint
             param_name.setdefault(id(p), "global_cond.spk.weight")
-    if removed or len(opt.param_groups) != len(ck["opt"]["param_groups"]):  # parameters gone since the checkpoint (e.g.
+    if removed or len(opt.param_groups) != len(ck["opt"]["param_groups"]) or (not missing and not same_sizes):  # parameters gone since the checkpoint (e.g.
         # singing inputs switched off), or regrouped (11-17: a new group moves params to the end): its own order, by name
         old_names = ckpt_param_order(ck)
         assert len(old_names) == n_old, (len(old_names), n_old)
@@ -249,6 +275,12 @@ def main():
     ck = torch.load(ck_path, map_location="cpu", weights_only=False) if args.resume and ck_path.exists() else None
     init = torch.load(args.init, map_location="cpu", weights_only=False) if args.init and not ck else None
     _st("checkpoint file read (torch.load)")
+    extra_langs = dict(((ck or init) or {}).get("extra_langs") or {})  # (12-21) languages added with dacts/add_lang.py
+    T.register_langs(extra_langs)
+    if extra_langs:  # (the data loader's worker processes load no model: they read the table from this file)
+        Path(args.out).mkdir(parents=True, exist_ok=True)
+        (Path(args.out) / "extra_langs.json").write_text(json.dumps(extra_langs, ensure_ascii=False), encoding="utf-8")
+        os.environ["GREY_EXTRA_LANGS"] = str(Path(args.out) / "extra_langs.json")
     cfg = Config.from_dict((ck or init)["cfg"]) if (ck or init) else Config()
     cfg.override(args.set)
     # (2026-11-09, you: "allow you to change stuff like this when you pause the run") runs/<run>/SET: one key=value per
@@ -478,8 +510,11 @@ def main():
         _own = [x for x in str(cfg.only_speakers or "").split(",") if x] or             sorted({i.get("spk_name") for i in (items or []) if i.get("spk_name")})
         _vids = [speakers[n] for n in _own if n in speakers]
         _rows = LORA.voice_rows(model, _vids) if (_vids and getattr(cfg, "lora_train_voice", True)) else 0
-        _tr, _tot = LORA.freeze_for_lora(model, (LORA.DELTA,) if _rows else
-                                         (("global_cond.spk.weight",) if getattr(cfg, "lora_train_voice", True) else ()))
+        _new_lang = ("global_cond.lang.weight", "global_cond.lang_mean.weight", "encoder.emb.weight") if extra_langs else ()
+        _tr, _tot = LORA.freeze_for_lora(model, ((LORA.DELTA,) if _rows else
+                                         (("global_cond.spk.weight",) if getattr(cfg, "lora_train_voice", True) else ())) + _new_lang)
+        if _new_lang:  # (12-21) an added language: its slot + the letter table learn too (small: ~0.08M)
+            print(f"LoRA: the added language(s) {', '.join(extra_langs)} train their slot + letters too", flush=True)
         if getattr(cfg, "lora_bf16_base", True) and str(dev).startswith("cuda"):
             print(f"LoRA: {LORA.half_frozen(model) / 1e6:.0f}M frozen weights stored in bf16", flush=True)
         print(f"LoRA rank {cfg.lora_rank}: {len(_ln) // 2} adapted layers, {_rows} voice rows of their own (table frozen), "
@@ -493,7 +528,7 @@ def main():
             text_lm.enable_fast()
     # (11-18, you: "remove ... and optimize") no weight average in LoRA runs: a second full copy of the model (+ a CPU
     # thread averaging it) for adapters that don't need it -- the trained weights themselves are saved and sampled
-    no_ema = getattr(cfg, "lora_rank", 0) > 0
+    no_ema = getattr(cfg, "lora_rank", 0) > 0 or bool(getattr(cfg, "no_ema", False))  # (12-06 you: no EMA; cfg.no_ema)
     ema = model if no_ema else copy.deepcopy(model).eval().requires_grad_(False)
     ema_params, model_params = list(ema.parameters()), list(model.parameters())
     n_enc = sum(p.numel() for p in model.encoder.parameters()) / 1e6
@@ -558,7 +593,8 @@ def main():
         if any(k.startswith("decoder.blocks.") for k in list(_res.unexpected_keys) + list(missing)):  # (11-14 Solver review)
             raise SystemExit(f"resume: decoder depth differs from the checkpoint (cfg.dec_layers={cfg.dec_layers}, checkpoint "
                              f"{ck['cfg'].get('dec_layers')}): fix --set / SET")
-        ema.load_state_dict(ck["ema"] if ck.get("ema") is not None else ck["model"], strict=False)
+        if not no_ema:  # (12-06: with no EMA, ema IS the model: loading the old average would overwrite the trained weights)
+            ema.load_state_dict(ck["ema"] if ck.get("ema") is not None else ck["model"], strict=False)
         if missing:
             print(f"resume: new parameters start fresh: {sorted({k.rsplit('.', 2)[0] for k in missing})}")
         if dlg is not None and "dialogue_tok.weight" in missing:  # (12-02) <voc> starts as "some sound", not BLANK
@@ -585,6 +621,7 @@ def main():
             torch.cuda.empty_cache()
         sched.load_state_dict(ck["sched"])
         sched.base_lrs = [g["initial_lr"] for g in opt.param_groups]  # (the checkpoint may have fewer groups)
+        print("resume: group lrs " + " ".join(f"{len(g_['params'])}p@{g_['initial_lr']:.2e}" for g_ in opt.param_groups), flush=True)  # (Solver 12-06)
         step = ck["step"]
         if head_opt is not None and "head_opt" in ck:
             head_opt.load_state_dict(ck["head_opt"])
@@ -659,7 +696,11 @@ def main():
                              contrast_m=getattr(cfg, "critic_contrast_m", 0.2), contrast_tau=getattr(cfg, "critic_contrast_tau", 0.05),
                              contrast_bank=getattr(cfg, "critic_contrast_bank", 256),
                              sv2_model=getattr(cfg, "critic_sv2", ""), sv_weight=getattr(cfg, "critic_sv_weight", 1.0),
-                             sv2_weight=getattr(cfg, "critic_sv2_weight", 0.0))
+                             sv2_weight=getattr(cfg, "critic_sv2_weight", 0.0),
+                             agree_w=getattr(cfg, "critic_agree", 0.0))  # (12-08 seed agreement)
+        critic.step_teacher = int(getattr(cfg, "critic_step_teacher", 0))  # (12-10 Solver: same-noise copy B rolled out as Ultra, no grad)
+        critic.teacher_steps = int(getattr(cfg, "critic_teacher_steps", 16))
+        critic.step_distill = int(getattr(cfg, "critic_step_distill", 0))  # (12-11 v18sd) every Nth pairable call distils Full's step
         if critic.sv2 is not None and max(1, int(getattr(cfg, "critic_group", 1))) < 2:
             raise SystemExit("critic_sv2 needs critic_group > 1 (it lives in the grouped path)")
         if critic.contrast_w > 0 and max(1, int(getattr(cfg, "critic_group", 1))) < 2:
@@ -670,10 +711,14 @@ def main():
         critic.bf16 = bool(getattr(cfg, "critic_bf16", False))  # (2026-11-09) decode + fingerprint in bf16
         critic.guidance, critic.pg = float(getattr(cfg, "critic_guidance", 1.0)), float(getattr(cfg, "critic_pg", 1.0))
         critic.cfg_from = float(getattr(cfg, "critic_cfg_from", 0.0))
+        critic.clean_prompt, critic.sigma_min = bool(getattr(cfg, "clean_prompt", False)), float(cfg.sigma_min)  # (12-06 V20b)
+        critic.anti_voice = float(getattr(cfg, "critic_av", 0.0))  # (12-06, Solver: the site adds 1.0 x (c - av))
+        critic.solver = str(getattr(cfg, "critic_solver", "euler"))  # (12-17 v18cf)
+        critic.cfg_text_only = bool(getattr(cfg, "critic_cfg_text_only", False))  # (12-09) the site's text-only CFG in the rollouts
         critic.cfg_until = float(getattr(cfg, "critic_cfg_until", 1.0))
         if critic.guidance != 1.0 or critic.pg != 1.0:
             print(f"critic: guided rollout, {critic.steps} steps, guidance {critic.guidance} for t {critic.cfg_from}..{critic.cfg_until}, "
-                  f"prompt guidance {critic.pg} (extra passes without gradient)", flush=True)
+                  f"prompt guidance {critic.pg}, anti-voice {critic.anti_voice}, solver {critic.solver} (extra passes without gradient)", flush=True)
         critic.top, critic.top_w, critic.last_top = None, float(getattr(cfg, "critic_top_weight", 0.0)), None
         if critic.top_w > 0:  # (2026-11-30) top-band audio judge on the critic's takes (dacts/top_judge.py)
             if critic.group < 2:
@@ -738,6 +783,8 @@ def main():
         if miss.missing_keys:
             raise SystemExit(f"teacher {cfg.teacher_ckpt}: decoder weights missing {miss.missing_keys[:5]}")
         tdec = tdec.to(dev).eval().requires_grad_(False)
+        if getattr(cfg, "teacher_bf16", False):  # (12-05 V20b: the frozen teacher in bf16 -- it runs under autocast anyway; -0.65 GB)
+            tdec = tdec.to(torch.bfloat16)
         del tck, tsd
         if cfg.compile:
             tdec.compile(dynamic=True)
@@ -770,7 +817,7 @@ def main():
             ema_cpu.join()
         torch.save({"model": model.state_dict(), "ema": ema.state_dict(), "opt": opt.state_dict(),
                     "sched": sched.state_dict(), "step": step, "cfg": cfg.to_dict(), "latent": latent.state(),
-                    "speakers": speakers, "conditioning": conditioning, "speaker_langs": speaker_langs,
+                    "speakers": speakers, "conditioning": conditioning, "speaker_langs": speaker_langs, **({"extra_langs": extra_langs} if extra_langs else {}),
                     **({"row_opt": row_opt.state_dict()} if row_opt is not None else {}),
                     **({"head_opt": head_opt.state_dict(), "head_sched": head_sched.state_dict()} if head_opt else {})},
                    ck_path)
@@ -781,13 +828,13 @@ def main():
             w = {k: (v.half() if v.is_floating_point() else v) for k, v in _plain(ema.state_dict()).items()}
             tmp = Path("models") / f"{out.name}.tmp"
             torch.save({"model": w, "ema": w, "step": step, "cfg": cfg.to_dict(), "latent": latent.state(),
-                        "speakers": speakers, "conditioning": conditioning, "speaker_langs": speaker_langs,
+                        "speakers": speakers, "conditioning": conditioning, "speaker_langs": speaker_langs, **({"extra_langs": extra_langs} if extra_langs else {}),
                         "source": str(ck_path)}, tmp)
             tmp.replace(Path("models") / f"{out.name}.pt")
         if snap and cfg.keep_ckpts and (not getattr(cfg, "keep_every", 0) or step % cfg.keep_every == 0):  # small snapshot to listen to / promote later (no optimizer, fp16 EMA weights)
             w = {k: (v.half() if v.is_floating_point() else v) for k, v in _plain(ema.state_dict()).items()}
             torch.save({"model": w, "ema": w, "step": step, "cfg": cfg.to_dict(), "latent": latent.state(),
-                        "speakers": speakers, "conditioning": conditioning, "speaker_langs": speaker_langs},
+                        "speakers": speakers, "conditioning": conditioning, "speaker_langs": speaker_langs, **({"extra_langs": extra_langs} if extra_langs else {})},
                        ck_dir / f"step_{step:06d}.pt")
 
     model.train()
@@ -880,15 +927,23 @@ def main():
             spk_w.grad = None
 
     cpool, cp = None, {"last": -10**9, "due": float(step), "calls": 0, "rows": 0, "w": 0.0, "edit": False,
-                      "nc": {False: [66.0], True: [21.0]}}  # (Solver 11-24: running MEDIAN of the last 21 reads per pool,
+                      "nc": {False: [66.0], True: [21.0], "d": [66.0]}}  # (Solver 11-24: running MEDIAN of the last 21 reads per pool,
     # seeded from v17.log's block medians: normal 66, word-gap 21 per unit weight)
     if critic is not None:
         critic.ref_weight = float(cfg.critic_weight)  # (the word critic's weight follows the call's: 1.0 when the pool is off)
     if critic is not None and getattr(cfg, "critic_pool", False):  # (11-24 train-loop rewrite: dacts/critic_pool.py)
         from dacts.critic_pool import CriticPool
-        cpool = CriticPool(int(cfg.critic_pool_rows))
+        # (12-08 Solver sweep, cfg.critic_pair_pool) with seed agreement a normal call takes half the rows and the critic
+        # rolls each out twice: before, it took critic_pool_rows, used the first half twice and dropped the other half
+        pair_n = (int(cfg.critic_pool_rows) // 2 if (getattr(cfg, "critic_pair_pool", False) and getattr(cfg, "critic_agree", 0.0) > 0
+                                                    and int(getattr(cfg, "critic_group", 1)) % 2 == 0
+                                                    and int(cfg.critic_pool_rows) % 2 == 0) else None)
+        cpool = CriticPool(int(cfg.critic_pool_rows), rows_normal=pair_n)
         print(f"critic: row pool, {cfg.critic_pool_rows} real rows per call, at least {cfg.critic_gap} steps apart, "
               f"pull {cfg.critic_pull} (main gradient clipped on its own first)", flush=True)
+        if pair_n or getattr(cfg, "critic_skip_vtv", False):
+            print(f"critic rows (12-08 sweep): skip voice-to-voice rows {bool(getattr(cfg, 'critic_skip_vtv', False))}, "
+                  f"normal call = {pair_n or int(cfg.critic_pool_rows)} real rows{' x 2 takes' if pair_n else ''}", flush=True)
     _st("setup done, entering the training loop")
     if torch.cuda.is_available():
         print(f"GPU memory held before the first step: {torch.cuda.memory_allocated() / 2**30:.2f} GB "
@@ -1056,7 +1111,15 @@ def main():
                 if "zs" in losses:
                     loss = loss + cfg.zs_weight * losses["zs"]
                 if "teach" in losses:  # frozen teacher decoder (cfg.teacher_ckpt, 2026-11-13)
-                    loss = loss + cfg.teacher_weight * losses["teach"]
+                    tw_ = cfg.teacher_weight
+                    th_, te_ = int(getattr(cfg, "teacher_hold", 0)), int(getattr(cfg, "teacher_end", 0))
+                    if te_ > th_ and step > th_:  # (12-05 V20b) held, then a cosine fade to 0 at teacher_end
+                        tw_ *= 0.5 * (1 + math.cos(math.pi * min(1.0, (step - th_) / (te_ - th_))))
+                    loss = loss + tw_ * losses["teach"]
+                    if "tfeat" in losses:  # (Solver 12-06 feature target, weighted by teach_feat_weight)
+                        loss = loss + losses["tfeat"]
+                    if "tdiff" in losses:  # (12-06 V20b push: dacts/model.py, already weighted by teach_diff_weight)
+                        loss = loss + losses["tdiff"]
                 if "vre" in losses:
                     loss = loss + getattr(cfg, "vre_weight", 1.0) * losses["vre"]
                 if "pitch" in losses:
@@ -1104,7 +1167,9 @@ def main():
                     _gn = lambda: torch.linalg.vector_norm(torch.stack([n_.float() for n_ in torch._foreach_norm([q.grad for q in main_params if q.grad is not None])]))  # noqa: E731
                     gnf = _gn().detach()
                     n_cr = float(critic_in.get("n_real", 0))  # (11-14 Solver: real, scored rows per critic step)
-                    sfx = "_e" if critic_in.get("edit") else ""  # (11-22 Solver) word-gap critic steps logged apart (critic_e ...)
+                    dist_ = critic.peek_distill(critic_in) if hasattr(critic, "peek_distill") else False  # (12-11 v18sd)
+                    sfx = "_d" if dist_ else "_e" if critic_in.get("edit") else ""
+                    nk_ = "d" if dist_ else cp["edit"]  # (its own running median: the distillation loss has its own gradient scale)  # (11-22 Solver) word-gap critic steps logged apart (critic_e ...)
                     if getattr(cfg, "critic_eval", False):  # (11-14 Solver) no dropout in the take the critic judges: rollout AND
                         model.decoder.eval()  # its backward (checkpointing recomputes the forward there) in eval mode
                     w_c = cfg.critic_weight
@@ -1113,7 +1178,7 @@ def main():
                         torch._foreach_mul_(gl_, torch.clamp(cfg.grad_clip / (gnf + 1e-6), max=1.0))
                         del gl_  # (11-24 smoke: the list kept every old gradient alive past zero_grad: +2 GB, OOM streak)
                         gnf = torch.clamp(gnf, max=cfg.grad_clip)
-                        nc_med = sorted(cp["nc"][cp["edit"]])[len(cp["nc"][cp["edit"]]) // 2]
+                        nc_med = sorted(cp["nc"][nk_])[len(cp["nc"][nk_]) // 2]
                         w_c = 2.0 * cfg.critic_pull / nc_med  # (Solver: deliberately ~2x, then the sum is clipped to
                         # sqrt(1 + pull^2): nearly every call lands with the critic part at ~pull, as v17's clip did at 1.0)
                     try:
@@ -1126,19 +1191,35 @@ def main():
                         c_part = torch.sqrt(torch.clamp(g_tot ** 2 - gnf ** 2, min=0.0))
                         nc_ = float(c_part) / max(w_c, 1e-12)
                         if math.isfinite(nc_) and nc_ > 0:
-                            cp["nc"][cp["edit"]] = (cp["nc"][cp["edit"]] + [nc_])[-21:]
+                            cp["nc"][nk_] = (cp["nc"][nk_] + [nc_])[-21:]
                         clip_c = cfg.critic_safety_clip or math.sqrt(1.0 + cfg.critic_pull ** 2)
                         s_c = torch.clamp(clip_c / (g_tot + 1e-6), max=1.0)
                         losses["crit_pull" + sfx] = c_part * s_c  # (the critic part after the clip: ~pull on nearly every call)
                         losses["crit_weak" + sfx] = (g_tot < clip_c).float()  # (calls the clip did not bite: weak, should be rare)
                         cp["calls"], cp["rows"], cp["w"] = cp["calls"] + 1, cp["rows"] + n_cr, w_c
-                    if r is not None:
+                    if r is not None and dist_:  # (12-11 v18sd) a distillation call: its loss and its own counts only
+                        losses["step_err"] = r[0]
+                        if getattr(critic, "last_step_err_off", None) is not None:  # (12-11 Solver) the same step, flag off
+                            losses["step_err_off"] = critic.last_step_err_off
+                        losses["step_err_on"] = torch.ones((), device=gnf.device)
+                        losses["crit_on_d"] = torch.ones((), device=gnf.device)
+                        if step <= 300 or not cp.get("d_said"):
+                            if not cp.get("d_said"):
+                                print(f"step {step}: first step_err {float(r[0]):.5f} (flag at zero = Full's own step error)", flush=True)
+                            cp["d_said"] = True
+                    elif r is not None:
                         losses["critic" + sfx] = r[1]  # (logged: mean voice match of the model's own takes, WavLM-SV)
                         losses["gnf" + sfx], losses["gnc" + sfx] = gnf, _gn().detach()  # (logged: grad norm without / with the critics)
                         losses["crit_n" + sfx] = torch.full((), n_cr, device=gnf.device)
                         losses["crit_on" + sfx] = torch.ones((), device=gnf.device)  # (11-14 Solver: critic steps that ran, the divisor)
                         if critic.last_cos2 is not None:
                             losses["critic2" + sfx] = critic.last_cos2  # (logged: the second verifier's voice match, ERes2NetV2)
+                        if getattr(critic, "last_agree", None) is not None:
+                            losses["crit_agree" + sfx] = critic.last_agree  # (12-08 logged: CAM++ take-vs-take of the same row, 2 seeds)
+                            losses["crit_agree_on" + sfx] = torch.ones((), device=gnf.device)  # (12-11: its own divisor)
+                        if getattr(critic, "last_step", None) is not None:
+                            losses["crit_step" + sfx] = critic.last_step  # (12-10 logged: CAM++ Euler take vs the Ultra teacher, same noise)
+                            losses["crit_step_on" + sfx] = torch.ones((), device=gnf.device)  # (12-11: its own divisor)
                         if critic.last_word is not None:
                             losses["wordcrit" + sfx] = critic.last_word  # (logged: KL real-vs-take letters, word critic)
                         if getattr(critic, "top", None) is not None and critic.top.last and not sfx:  # (logged: top-band judge; it skips word-gap calls)
@@ -1280,12 +1361,18 @@ def main():
                 n_good = max(1.0, float(n_ok))
                 # (11-14 Solver) critic values: mean over the critic steps that actually ran (crit_on), not over every slot;
                 # crit_ran = the share of critic slots that ran (empty windows / no eligible rows skip the critic)
-                CK = ("critic", "critic2", "wordcrit", "contrast", "c_wrong", "c_margin", "gnf", "gnc", "crit_n", "crit_pull", "crit_weak",
+                CK = ("critic", "critic2", "crit_agree", "crit_step", "wordcrit", "contrast", "c_wrong", "c_margin", "gnf", "gnc", "crit_n", "crit_pull", "crit_weak",
                       "top_acc", "top_d", "topcrit")  # (11-30: the top judge's values only exist on critic steps)
                 n_c = float(acc.pop("crit_on", 0.0))
                 n_e = float(acc.pop("crit_on_e", 0.0))  # (11-22) word-gap critic steps: their own divisor
                 n_d = float(acc.pop("dlg_on", 0.0))  # (12-02) conversation steps: dlg_* averaged over those only
-                acc = {k: float(v) / (max(1.0, n_c) if k in CK else max(1.0, n_e) if k[:-2] in CK and k.endswith("_e")
+                # (12-11) crit_agree / crit_step exist on only some critic calls (step teacher: every other one): their own
+                # counts, else the mean over all critic calls halves them and jitters with how the calls fall in the window
+                n_own = {k + s: float(acc.pop(k + "_on" + s, 0.0)) for k in ("crit_agree", "crit_step") for s in ("", "_e")}
+                n_own["step_err"] = n_own["step_err_off"] = float(acc.pop("step_err_on", 0.0))
+                n_dd = float(acc.pop("crit_on_d", 0.0))  # (12-11 v18sd) distillation calls: their crit_pull_d / crit_weak_d / gnf_d ...
+                n_own.update({k: n_dd for k in list(acc) if k.endswith("_d") and k[:-2] in CK})
+                acc = {k: float(v) / max(1.0, n_own[k]) if n_own.get(k) else float(v) / (max(1.0, n_c) if k in CK else max(1.0, n_e) if k[:-2] in CK and k.endswith("_e")
                                       else max(1.0, n_d) if k.startswith("dlg_")
                                       else max(1.0, n_good - n_d) if k in ("fm", "prior", "dur") else n_good)
                        for k, v in acc.items()}
@@ -1299,7 +1386,7 @@ def main():
                 if critic is not None and getattr(critic, "top", None) is not None and getattr(critic.top, "ratio_last", None) is not None:
                     acc["top_ratio"] = critic.top.ratio_last  # (the latest reading: it is taken every 20th judge call)
                 n_ok = 0.0
-                msg = " ".join(f"{k} {v:.4f}" for k, v in acc.items())
+                msg = " ".join((f"{k} {v:.4g}" if k in ("step_err", "step_err_off") else f"{k} {v:.4f}") for k, v in acc.items())  # (12-11: step_err can be small)
                 peak = max(mem_pk["hold"], torch.cuda.max_memory_allocated()) / 2**30 if torch.cuda.is_available() else 0.0
                 torch.cuda.reset_peak_memory_stats() if torch.cuda.is_available() else None
                 ph = ""
@@ -1476,6 +1563,8 @@ def main():
                 torch.backends.cuda.cufft_plan_cache[0].clear()  # (the set's FFT plans: see the cap above)
                 torch.cuda.empty_cache()
                 model.train()
+                if hasattr(model.decoder, "_pin"):  # (12-06) the sampler's prompt pin off again: the critic's eval-mode rollouts
+                    model.decoder._pin = None     # pin their own (dacts/voice_critic.py), a stale one would be applied too
                 t0 = time.time()
             if step >= cfg.max_steps:
                 break

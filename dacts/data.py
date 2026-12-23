@@ -411,6 +411,13 @@ class CodesDataset(Dataset):
                 segs = pids + segs
                 tokens, known_len = ta + tokens, got * self.cfg.patch
                 prev_text = " ".join(txt)  # the prompt's words are the "previous line", as when cloning
+        # (12-09 fresh-session review, you "Go ahead") the site gives ONE clip: prompt, reference segment and delivery all come
+        # from it (Seed-TTS prompts ~4.5 s). Training drew the reference segment (1-4 other clips) and the delivery clip
+        # separately. cfg.ref_from_prompt = share of rows WITH a prompt whose reference segment and delivery clip are cut
+        # from the prompt frames themselves. 0 = the old path exactly (no extra random draw).
+        prompt_ref = None
+        if used and known_len >= 100 and getattr(self.cfg, "ref_from_prompt", 0.0) > 0 and random.random() < self.cfg.ref_from_prompt:
+            prompt_ref = np.ascontiguousarray(codes[:, :known_len].T, dtype=np.float32)  # (T_prompt, D)
         repa = None
         if getattr(self.cfg, "repa_weight", 0) > 0 and not getattr(self.cfg, "_repa_off", False):  # SSL targets (T', repa_dim), padded/trimmed to the latents
             n = codes.shape[1]
@@ -472,6 +479,13 @@ class CodesDataset(Dataset):
                     break
             if got >= 100:
                 vre = np.concatenate(parts)
+        if prompt_ref is not None:  # (12-09) as served: the reference segment = the prompt clip(s), delivery = up to 8 s of it
+            if self.vre:
+                vre = prompt_ref[: int(self.cfg.vre_max_sec * 50)]
+            if self.dlv:
+                n_ = min(len(prompt_ref), 400)
+                s_ = random.randint(0, len(prompt_ref) - n_)
+                dlv = prompt_ref[s_:s_ + n_]
         if tch and getattr(self, "_enh_shown", 0) < 5:  # (12-04 first-batch check, Solver: all four the take's enh_ref)
             self._enh_shown = getattr(self, "_enh_shown", 0) + 1
             print(f"ENH_ROW {it['id']} prompt={ref_o['id'] if ref_o is not None else None} prompt_frames={known_len} "

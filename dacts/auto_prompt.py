@@ -129,7 +129,7 @@ def spoken_language(wav44: torch.Tensor, device: str = "cuda"):
 def transcribe(wav44: torch.Tensor, device: str = "cuda", language=None, beams: int = 5) -> str:
     x = AF.resample(wav44.float(), 44100, 16000).numpy()
     if USE_FW:
-        segs, _ = _fw(device).transcribe(x, language=language, beam_size=beams, task="transcribe", condition_on_previous_text=False)
+        segs, _ = _fw(device).transcribe(x, language=(language or "").split("-")[0] or None, beam_size=beams, task="transcribe", condition_on_previous_text=False)
         return " ".join(s.text.strip() for s in segs).strip()
     kw = {"task": "transcribe", "num_beams": beams, **({"language": language} if language else {})}
     return _pipe(device)({"raw": x, "sampling_rate": 16000}, generate_kwargs=kw)["text"].strip()

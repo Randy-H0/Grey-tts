@@ -140,7 +140,7 @@ class VoiceCritic(nn.Module):
     def __init__(self, latent, device="cuda", crop: int = 150, steps: int = 4, sway: float = -1.0, compile_mode: str = "",
                  sv_model: str = "microsoft/wavlm-base-plus-sv", asr_model: str = "", asr_weight: float = 0.0,
                  contrast_weight: float = 0.0, contrast_m: float = 0.2, contrast_tau: float = 0.05, contrast_bank: int = 256,
-                 sv2_model: str = "", sv_weight: float = 1.0, sv2_weight: float = 0.0):
+                 sv2_model: str = "", sv_weight: float = 1.0, sv2_weight: float = 0.0, agree_w: float = 0.0):
         """compile_mode (2026-11-01, "only 35% of gpu is used"): "" eager; "default": the rollout's checkpointed decoder
         step and the KVAE decode compiled (fixed shapes: the window, the crop and the 32 voice tokens never change, only
         the row count); "graphs": the rollout step also as CUDA graphs (one replay instead of thousands of launches)."""
@@ -174,9 +174,25 @@ class VoiceCritic(nn.Module):
             assert sv2_model == "eres2", sv2_model
             from .eres2 import Eres2Verifier
             self.sv2 = Eres2Verifier().to(device)
+        # seed agreement (12-08, you: "Let's fix this wandering then"; Solver notes_solver/EN_IDENTITY.md section 4): each
+        # critic row rolled out twice from different starting noise, the two takes' fingerprints pulled together.
+        # 0 = the old path exactly. last_agree is logged as crit_agree (CAM++ take-vs-take of the same row).
+        self.agree_w, self.last_agree, self._paired = float(agree_w), None, False
+        # (12-10 Solver, step teacher) step_teacher N > 0: every Nth paired call both copies of a row get the SAME noise; copy B
+        # is rolled out without gradient as Ultra (midpoint, teacher_steps, same guidance) and copy A is pulled to B's voice
+        # vectors (agreement term with B detached). 0 = the old path exactly. last_step = CAM++ A vs B, logged as crit_step.
+        self.step_teacher, self.teacher_steps, self._teach, self._pcalls, self.last_step = 0, 16, False, 0, None
+        # (12-11 Solver, v18sd) step_distill N > 0: every Nth pairable call is a step-distillation call (see _distill); last_kind
+        # "distill" marks it for train.py (its own gradient sizing and log keys). step_err = its loss (logged).
+        self.step_distill, self._dcalls, self.last_kind, self.full_steps = 0, 0, "voice", 8
+        self.solver = "euler"  # (12-17 v18cf) "midpoint_reuse" = the site's Full: midpoint, guidance passes once per step, delta reused at the midpoint
         self.rs = AT.Resample(KVAE_SR, 16000).to(device)  # (AF.resample rebuilt this filter every call: ~13% of the critic's CPU)
         self.crop, self.steps, self.sway = crop, steps, sway
         self.guidance, self.pg, self.cfg_from, self.cfg_until = 1.0, 1.0, 0.0, 1.0  # (12-01) guided rollout (cfg.critic_*)
+        # (12-06 V20b, Solver spec) clean_prompt models: known frames pinned clean in the conditional (and anti-voice) pass,
+        # noised to the step level in the u / np passes, clean in the output; anti_voice > 0 adds the site's (c - av) pass
+        self.clean_prompt, self.sigma_min, self.anti_voice = False, 0.0, 0.0
+        self.cfg_text_only = False  # (12-09, cfg.critic_cfg_text_only) the "u" pass keeps prompt + reference (as dacts.model.CFG_TEXT_ONLY)
         self.group = 1  # rows fingerprinted per call (cfg.critic_group; 1 = one at a time, the least memory)
         self.bf16 = False  # (2026-11-09, cfg.critic_bf16) decode + fingerprint under bf16 autocast instead of fp32
         assert compile_mode in ("", "default", "graphs"), compile_mode
@@ -238,25 +254,29 @@ class VoiceCritic(nn.Module):
         a = (a - a.mean(-1, keepdim=True)) / (a.var(-1, keepdim=True) + 1e-7).sqrt()  # the feature extractor's normalisation
         return F.normalize(self.sv(input_values=a).embeddings.float(), dim=-1)
 
-    def rollout(self, decoder, ci, fast: bool = False):
+    def rollout(self, decoder, ci, fast: bool = False, x=None):
         """The model's own clone of the windows in ci (patched, normalized latents), gradient through every step.
         fast: the compiled decoder, every step's activations kept (no checkpoint recomputation): it runs after the
         main step's graph is freed, and 4 steps x a few 6 s windows weigh less than one training batch."""
         n = self.steps
         u = torch.linspace(0, 1, n + 1)
         ts_f = (u + self.sway * (torch.cos(math.pi / 2 * u) - 1 + u)).tolist()  # (as synthesize: steps crowd the start)
-        x = torch.randn_like(ci["x1"])
+        if x is None and self._teach:
+            return self._teach_rollout(decoder, ci, fast)
+        x = torch.randn_like(ci["x1"]) if x is None else x
         b = x.shape[0]
-        if self.guidance != 1.0 or self.pg != 1.0:
-            return self._rollout_guided(decoder, ci, x, ts_f)
+        pin = self._pin_parts(ci, x)
+        if self.guidance != 1.0 or self.pg != 1.0 or self.anti_voice > 0 or self.solver == "midpoint_reuse":
+            return self._rollout_guided(decoder, ci, x, ts_f, pin)
+        pc = (lambda x_: x_) if pin is None else (lambda x_: torch.where(pin[0], pin[1].to(x_.dtype), x_))  # noqa: E731
         if self.compile_mode and x.is_cuda and not fast:
             f = self._compiled_step(decoder)
             if self.compile_mode == "graphs":
                 torch.compiler.cudagraph_mark_step_begin()
             for k in range(n):
                 tk = torch.full((b,), ts_f[k], device=x.device)
-                x = x + (ts_f[k + 1] - ts_f[k]) * f(x, tk, ci["cond"], ci["mask"], ci["g"], ci["ctx"], ci["ref"])
-            return x
+                x = x + (ts_f[k + 1] - ts_f[k]) * f(pc(x), tk, ci["cond"], ci["mask"], ci["g"], ci["ctx"], ci["ref"])
+            return pc(x)
         for k in range(n):
             tk = torch.full((b,), ts_f[k], device=x.device)
 
@@ -266,13 +286,100 @@ class VoiceCritic(nn.Module):
                     return decoder.forward(x_, tk_, ci["cond"], ci["mask"], ci["g"], ctx=ci["ctx"], ref=ci["ref"]).float()
             if fast:
                 with torch.autocast("cuda", dtype=torch.bfloat16, enabled=x.is_cuda):
-                    v = decoder(x, tk, ci["cond"], ci["mask"], ci["g"], ctx=ci["ctx"], ref=ci["ref"]).float()
+                    v = decoder(pc(x), tk, ci["cond"], ci["mask"], ci["g"], ctx=ci["ctx"], ref=ci["ref"]).float()
                 x = x + (ts_f[k + 1] - ts_f[k]) * v
             else:
-                x = x + (ts_f[k + 1] - ts_f[k]) * checkpoint(step, x, use_reentrant=False)
-        return x
+                x = x + (ts_f[k + 1] - ts_f[k]) * checkpoint(step, pc(x), use_reentrant=False)
+        return pc(x)
 
-    def _rollout_guided(self, decoder, ci, x, ts_f):
+    def _teach_rollout(self, decoder, ci, fast):
+        """(12-10 step teacher) pairs [0, 0, 1, 1, ...] get one noise per pair; the student rollout runs on every row as
+        today (fixed shapes), then each pair's copy B (odd rows) is replaced by the no-gradient Ultra take from the same noise."""
+        x = torch.randn_like(ci["x1"])
+        B = x.shape[0]
+        h2 = min(int(ci.get("n_real", B)), B) // 2 * 2
+        x[1:h2:2] = x[0:h2:2]
+        xs = self.rollout(decoder, ci, fast, x=x)
+        if h2 == 0:
+            return xs
+        odd = torch.arange(1, h2, 2, device=x.device)
+        sub = {}
+        for k, v in ci.items():
+            if k == "ref" and v is not None:
+                sub[k] = tuple(r[odd] for r in v)
+            else:
+                sub[k] = v[odd] if torch.is_tensor(v) and v.dim() >= 1 and v.shape[0] == B else v
+        with torch.no_grad():
+            xb = self._teacher(decoder, sub, x[odd].clone())
+        xs = xs.clone()
+        xs[odd] = xb.to(xs.dtype)
+        return xs
+
+    @torch.no_grad()
+    def _teacher(self, decoder, ci, x):
+        """(12-10) the Ultra sampler as the site runs it: midpoint, teacher_steps, the same sway / guidance as the rollout."""
+        n = int(self.teacher_steps)
+        u = torch.linspace(0, 1, n + 1)
+        ts = (u + self.sway * (torch.cos(math.pi / 2 * u) - 1 + u)).tolist()
+        pin = self._pin_parts(ci, x)
+        pc = (lambda x_: x_) if pin is None else (lambda x_: torch.where(pin[0], pin[1].to(x_.dtype), x_))  # noqa: E731
+        for k in range(n):
+            dt = ts[k + 1] - ts[k]
+            xm = x + 0.5 * dt * self._gvel(decoder, ci, x, ts[k], pin)
+            x = x + dt * self._gvel(decoder, ci, xm, ts[k] + 0.5 * dt, pin)
+        return pc(x)
+
+    @torch.no_grad()
+    def _gvel(self, decoder, ci, x, t, pin):
+        """one guided velocity, no gradient, the passes of _rollout_guided at time t (plain decoder: any batch size)"""
+        b = x.shape[0]
+        cond, mask, g, ctx, ref = ci["cond"], ci["mask"], ci["g"], ci["ctx"], ci["ref"]
+        zc = None if ctx is None else torch.zeros_like(ctx)
+        ref_off = None if ref is None else (ref[0], ref[1], torch.zeros_like(ref[2]))
+        pc = (lambda x_: x_) if pin is None else (lambda x_: torch.where(pin[0], pin[1].to(x_.dtype), x_))  # noqa: E731
+        ctx_av = None
+        kn_ = ci.get("known")
+        kn_ = pin[0] if pin is not None else (None if kn_ is None or not bool(kn_.any()) else kn_[..., None].bool())
+        if self.anti_voice > 0 and ctx is not None and kn_ is not None:
+            kf = kn_.to(ctx.dtype)
+            D_ = x.shape[-1]
+            pm = (ctx[..., :D_] * kf).sum(1, keepdim=True) / kf.sum(1, keepdim=True).clamp(min=1)
+            ctx_av = ctx.clone()
+            ctx_av[..., :D_] = (ctx[..., :D_] - pm) * kf
+        tk = torch.full((b,), float(t), device=x.device)
+        xc = pc(x)
+        xn = x if pin is None else torch.where(pin[0], ((1 - (1 - self.sigma_min) * t) * pin[2] + t * pin[1]).to(x.dtype), x)
+        P = [("c", cond, xc, ctx, ref)]
+        if self.guidance != 1.0 and self.cfg_from <= t < self.cfg_until:
+            P.append(("u", torch.zeros_like(cond), xn, ctx if self.cfg_text_only else zc, ref if self.cfg_text_only else ref_off))
+        if self.pg != 1.0 and ctx is not None:
+            P.append(("np", cond, xn, zc, ref_off))
+        if ctx_av is not None:
+            P.append(("av", cond, x if pin is None else torch.where(pin[0], ctx_av[..., : x.shape[-1]].to(x.dtype), x), ctx_av, ref))
+        cat2 = lambda a, k: None if a is None else torch.cat([a] * k)  # noqa: E731
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=x.is_cuda):
+            out = decoder.forward(torch.cat([p[2] for p in P]), torch.cat([tk] * len(P)), torch.cat([p[1] for p in P]),
+                                  cat2(mask, len(P)), cat2(g, len(P)),
+                                  ctx=None if ctx is None else torch.cat([p[3] for p in P]),
+                                  ref=None if ref is None else tuple(torch.cat([p[4][i] for p in P]) for i in range(3))).float()
+        V = {p[0]: out[i * b:(i + 1) * b] for i, p in enumerate(P)}
+        v = V["c"]
+        if "u" in V:
+            v = v + (self.guidance - 1.0) * (V["c"] - V["u"])
+        if "np" in V:
+            v = v + (self.pg - 1.0) * (V["c"] - V["np"])
+        if "av" in V:
+            v = v + self.anti_voice * (V["c"] - V["av"])
+        return v
+
+    def _pin_parts(self, ci, x0):
+        """(12-06) (known mask (B,T,1), clean prompt frames, starting noise) for clean_prompt models, else None."""
+        kn, ctx = ci.get("known"), ci.get("ctx")
+        if not self.clean_prompt or kn is None or ctx is None or not bool(kn.any()):
+            return None
+        return kn[..., None].bool(), ctx[..., : x0.shape[-1]], x0.detach().clone()
+
+    def _rollout_guided(self, decoder, ci, x, ts_f, pin=None):
         """(12-01) The rollout as the site clones: per step the conditional pass (gradient, checkpointed) plus, without
         gradient, the unconditional pass (no text, no prompt, no reference; voice / style labels kept, as synthesize)
         from t >= cfg_from, and the no-prompt pass (text kept, no prompt, no reference) for prompt guidance.
@@ -284,6 +391,16 @@ class VoiceCritic(nn.Module):
 
         def cat2(a, k):  # the extra passes stacked on the batch (one decoder call)
             return None if a is None else torch.cat([a] * k)
+        ctx_av = None
+        kn_ = ci.get("known")  # (12-07 v18av) the prompt frames: pin's mask for clean_prompt models, ci["known"] otherwise (v18.5)
+        kn_ = pin[0] if pin is not None else (None if kn_ is None or not bool(kn_.any()) else kn_[..., None].bool())
+        if self.anti_voice > 0 and ctx is not None and kn_ is not None:  # the same prompt, its voice colour removed (as synthesize)
+            kf = kn_.to(ctx.dtype)
+            D_ = x.shape[-1]
+            pm = (ctx[..., :D_] * kf).sum(1, keepdim=True) / kf.sum(1, keepdim=True).clamp(min=1)
+            ctx_av = ctx.clone()
+            ctx_av[..., :D_] = (ctx[..., :D_] - pm) * kf
+        pc = (lambda x_: x_) if pin is None else (lambda x_: torch.where(pin[0], pin[1].to(x_.dtype), x_))  # noqa: E731
 
         for k in range(len(ts_f) - 1):
             tk = torch.full((b,), ts_f[k], device=x.device)
@@ -291,22 +408,28 @@ class VoiceCritic(nn.Module):
             def step(x_, tk_=tk):
                 with torch.autocast("cuda", dtype=torch.bfloat16, enabled=x_.is_cuda):
                     return decoder.forward(x_, tk_, cond, mask, g, ctx=ctx, ref=ref).float()
+            xc = pc(x)
             if self.compile_mode and x.is_cuda:  # (the old rollout's compiled, checkpointed step for the gradient pass)
-                vc = self._compiled_step(decoder)(x, tk, cond, mask, g, ctx, ref)
+                vc = self._compiled_step(decoder)(xc, tk, cond, mask, g, ctx, ref)
             else:
-                vc = checkpoint(step, x, use_reentrant=False)
-            P = []
+                vc = checkpoint(step, xc, use_reentrant=False)
+            xd = x.detach()
+            xn = xd if pin is None else torch.where(pin[0], ((1 - (1 - self.sigma_min) * ts_f[k]) * pin[2] + ts_f[k] * pin[1]).to(xd.dtype), xd)
+            P = []  # (name, cond, x in, ctx, ref): u / np as the site's no-flag rows, av with its own (voice-less) prompt pinned
             if self.guidance != 1.0 and self.cfg_from <= ts_f[k] < self.cfg_until:  # (the site: 0.1 <= t < 0.7, cfg_until default)
-                P.append(("u", torch.zeros_like(cond)))
+                P.append(("u", torch.zeros_like(cond), xn, ctx if self.cfg_text_only else zc, ref if self.cfg_text_only else ref_off))
             if self.pg != 1.0 and ctx is not None:
-                P.append(("np", cond))
+                P.append(("np", cond, xn, zc, ref_off))
+            if ctx_av is not None:
+                P.append(("av", cond, xd if pin is None else torch.where(pin[0], ctx_av[..., : xd.shape[-1]].to(xd.dtype), xd),
+                          ctx_av, ref))  # (v18.5: the same x as the conditional pass, as synthesize)
             if P:
-                m = len(P)
                 with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=x.is_cuda):
-                    out = decoder.forward(cat2(x.detach(), m), torch.cat([tk] * m), torch.cat([c for _, c in P]),
-                                          cat2(mask, m), cat2(g, m), ctx=cat2(zc, m),
-                                          ref=None if ref_off is None else tuple(cat2(r, m) for r in ref_off)).float()
-                V = {name: out[i * b:(i + 1) * b] for i, (name, _) in enumerate(P)}
+                    out = decoder.forward(torch.cat([p[2] for p in P]), torch.cat([tk] * len(P)), torch.cat([p[1] for p in P]),
+                                          cat2(mask, len(P)), cat2(g, len(P)),
+                                          ctx=None if ctx is None else torch.cat([p[3] for p in P]),
+                                          ref=None if ref is None else tuple(torch.cat([p[4][i] for p in P]) for i in range(3))).float()
+                V = {p[0]: out[i * b:(i + 1) * b] for i, p in enumerate(P)}
                 # (Solver 12-01) straight-through: the guidance delta is a constant in the backward. Same forward values;
                 # backward = the old rollout's chain (I + dt Jc) along the guided path. Through vc it would be
                 # I + 4 dt Jc: sign-flipped and up to 3x too large over the last steps.
@@ -315,11 +438,155 @@ class VoiceCritic(nn.Module):
                     gd = gd + (self.guidance - 1.0) * (vc - V["u"])
                 if "np" in V:
                     gd = gd + (self.pg - 1.0) * (vc - V["np"])
+                if "av" in V:
+                    gd = gd + self.anti_voice * (vc - V["av"])
                 v = vc + gd.detach()
             else:
+                gd = None
                 v = vc
-            x = x + (ts_f[k + 1] - ts_f[k]) * v
-        return x
+            dt = ts_f[k + 1] - ts_f[k]
+            if self.solver == "midpoint_reuse":
+                # (12-17 v18cf) the site's Full (dacts/model.py synthesize, guide_reuse): half a step with the full guided
+                # velocity, then the CONDITIONAL pass alone at the midpoint (gradient, checkpointed) + this step's guidance
+                # delta reused (constant in the backward, as above).
+                tm = torch.full((b,), ts_f[k] + 0.5 * dt, device=x.device)
+                xm = pc(x + 0.5 * dt * v)
+
+                def step_m(x_, tk_=tm):
+                    with torch.autocast("cuda", dtype=torch.bfloat16, enabled=x_.is_cuda):
+                        return decoder.forward(x_, tk_, cond, mask, g, ctx=ctx, ref=ref).float()
+                if self.compile_mode and x.is_cuda:
+                    vcm = self._compiled_step(decoder)(xm, tm, cond, mask, g, ctx, ref)
+                else:
+                    vcm = checkpoint(step_m, xm, use_reentrant=False)
+                v = vcm if gd is None else vcm + gd.detach()
+            x = x + dt * v
+        return pc(x)
+
+    def peek_distill(self, ci) -> bool:
+        """(12-11) will the next forward(ci) be a step-distillation call? (train.py sizes its gradient apart)"""
+        if self.step_distill <= 0 or self.agree_w <= 0 or ci.get("edit") or self.group % 2:
+            return False
+        B = ci["x1"].shape[0]
+        h = min(int(ci.get("n_real", B)), B) if ci.get("pair_all") else min(int(ci.get("n_real", B)), B) // 2
+        return h > 0 and (self._dcalls + 1) % self.step_distill == 0
+
+    def _gvel_rows(self, decoder, ci, x, t, pin, grad):
+        """(12-11) one guided velocity with a per-row time t (B,): the passes of _rollout_guided; the text guidance only on
+        rows with cfg_from <= t < cfg_until. grad: the conditional pass carries the gradient (checkpointed), the guidance
+        deltas are constants (straight-through, as _rollout_guided)."""
+        b = x.shape[0]
+        cond, mask, g, ctx, ref = ci["cond"], ci["mask"], ci["g"], ci["ctx"], ci["ref"]
+        zc = None if ctx is None else torch.zeros_like(ctx)
+        ref_off = None if ref is None else (ref[0], ref[1], torch.zeros_like(ref[2]))
+        cat2 = lambda a, k: None if a is None else torch.cat([a] * k)  # noqa: E731
+        pc = (lambda x_: x_) if pin is None else (lambda x_: torch.where(pin[0], pin[1].to(x_.dtype), x_))  # noqa: E731
+        ctx_av = None
+        kn_ = ci.get("known")
+        kn_ = pin[0] if pin is not None else (None if kn_ is None or not bool(kn_.any()) else kn_[..., None].bool())
+        if self.anti_voice > 0 and ctx is not None and kn_ is not None:
+            kf = kn_.to(ctx.dtype)
+            D_ = x.shape[-1]
+            pm = (ctx[..., :D_] * kf).sum(1, keepdim=True) / kf.sum(1, keepdim=True).clamp(min=1)
+            ctx_av = ctx.clone()
+            ctx_av[..., :D_] = (ctx[..., :D_] - pm) * kf
+        tt = t.view(-1, 1, 1)
+        fl = getattr(decoder, "flag_on", False)
+
+        def cpass(x_):  # (the checkpoint recomputes this in the backward, after the flag is reset: it carries its own flag)
+            f0 = getattr(decoder, "flag_on", False)
+            decoder.flag_on = fl
+            try:
+                with torch.autocast("cuda", dtype=torch.bfloat16, enabled=x_.is_cuda):
+                    return decoder.forward(x_, t, cond, mask, g, ctx=ctx, ref=ref).float()
+            finally:
+                decoder.flag_on = f0
+        xc = pc(x)
+        vc = checkpoint(cpass, xc, use_reentrant=False) if grad else cpass(xc)
+        xd = x.detach()
+        xn = xd if pin is None else torch.where(pin[0], ((1 - (1 - self.sigma_min) * tt) * pin[2] + tt * pin[1]).to(xd.dtype), xd)
+        P = []
+        on_u = ((t >= self.cfg_from) & (t < self.cfg_until)).float().view(-1, 1, 1)
+        if self.guidance != 1.0 and bool(on_u.any()):
+            P.append(("u", torch.zeros_like(cond), xn, ctx if self.cfg_text_only else zc, ref if self.cfg_text_only else ref_off))
+        if self.pg != 1.0 and ctx is not None:
+            P.append(("np", cond, xn, zc, ref_off))
+        if ctx_av is not None:
+            P.append(("av", cond, xd if pin is None else torch.where(pin[0], ctx_av[..., : xd.shape[-1]].to(xd.dtype), xd), ctx_av, ref))
+        if not P:
+            return vc
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=x.is_cuda):
+            out = decoder.forward(torch.cat([p[2] for p in P]), torch.cat([t] * len(P)), torch.cat([p[1] for p in P]),
+                                  cat2(mask, len(P)), cat2(g, len(P)),
+                                  ctx=None if ctx is None else torch.cat([p[3] for p in P]),
+                                  ref=None if ref is None else tuple(torch.cat([p[4][i] for p in P]) for i in range(3))).float()
+        V = {p[0]: out[i * b:(i + 1) * b] for i, p in enumerate(P)}
+        vcd = vc.detach()
+        gd = 0.0
+        if "u" in V:
+            gd = gd + (self.guidance - 1.0) * on_u * (vcd - V["u"])
+        if "np" in V:
+            gd = gd + (self.pg - 1.0) * (vcd - V["np"])
+        if "av" in V:
+            gd = gd + self.anti_voice * (vcd - V["av"])
+        return vc + gd
+
+    def _distill(self, decoder, ci, weight, patch):
+        """(12-11 Solver, v18sd) step distillation with a switch. Teacher: guided midpoint over teacher_steps (Ultra), no
+        gradient, flag off; its states at Full's grid points (every (teacher_steps / full_steps)-th point of the same sway
+        grid). Student: per row one Full step k, from the teacher's state at k, ONE guided midpoint step with gradient, flag
+        ON. Loss: mean over generated frames of ((student end - teacher end) / dt)^2. -> (loss detached, loss detached)."""
+        B = ci["x1"].shape[0]
+        nr = min(int(ci.get("n_real", B)), B)
+        if nr == 0:
+            return None
+        ci = {k: ((tuple(r[:nr] for r in v) if k == "ref" and v is not None else
+                   v[:nr] if torch.is_tensor(v) and v.dim() >= 1 and v.shape[0] == B else v)) for k, v in ci.items()}
+        n, nf = int(self.teacher_steps), int(self.full_steps)
+        assert n % nf == 0, (n, nf)
+        r_ = n // nf
+        u = torch.linspace(0, 1, n + 1)
+        ts = (u + self.sway * (torch.cos(math.pi / 2 * u) - 1 + u)).tolist()
+        x0 = torch.randn_like(ci["x1"])
+        pin = self._pin_parts(ci, x0)
+        dev = x0.device
+        flag0 = getattr(decoder, "flag_on", False)
+        try:
+            decoder.flag_on = False
+            S, x = [x0.clone()], x0.clone()
+            with torch.no_grad():
+                for k in range(n):
+                    dt = ts[k + 1] - ts[k]
+                    tk = torch.full((nr,), ts[k], device=dev)
+                    xm = x + 0.5 * dt * self._gvel_rows(decoder, ci, x, tk, pin, False)
+                    x = x + dt * self._gvel_rows(decoder, ci, xm, tk + 0.5 * dt, pin, False)
+                    if (k + 1) % r_ == 0:
+                        S.append(x.clone())
+            S = torch.stack(S)  # (nf + 1, nr, T, C)
+            kk = torch.randint(nf, (nr,), device=dev)
+            ar = torch.arange(nr, device=dev)
+            xa, xb = S[kk, ar], S[kk + 1, ar]
+            tg = torch.tensor(ts, device=dev)
+            t0, t1 = tg[kk * r_], tg[(kk + 1) * r_]
+            dt = (t1 - t0).view(-1, 1, 1)
+            decoder.flag_on = True
+            xm = xa + 0.5 * dt * self._gvel_rows(decoder, ci, xa, t0, pin, True)
+            xs = xa + dt * self._gvel_rows(decoder, ci, xm, t0 + 0.5 * (t1 - t0), pin, True)
+            decoder.flag_on = False  # (12-11 Solver) the same step with the flag OFF, no gradient: the switch's gain on the same calls
+            with torch.no_grad():
+                xm0 = xa + 0.5 * dt * self._gvel_rows(decoder, ci, xa, t0, pin, False)
+                xs0 = xa + dt * self._gvel_rows(decoder, ci, xm0, t0 + 0.5 * (t1 - t0), pin, False)
+        finally:
+            decoder.flag_on = flag0
+        gm = ci["gen"].to(xs.dtype)  # (nr, T) generated frames (patched frames: the latents' own time axis)
+        err = (((xs - xb) / dt) ** 2).mean(-1)
+        loss = (err * gm).sum() / gm.sum().clamp(min=1.0)
+        self.last_step_err = loss.detach()
+        self.last_step_err_off = (((((xs0 - xb) / dt) ** 2).mean(-1) * gm).sum() / gm.sum().clamp(min=1.0)).detach()
+        if weight is not None:
+            (weight * loss).backward()
+            return loss.detach(), loss.detach()
+        return loss, loss.detach()
 
     def forward(self, decoder, ci, patch: int = 1, fast: bool = False, weight: float | None = None):
         """-> (loss, mean cosine) or None when no window has room for a crop of the take and of its prompt.
@@ -328,6 +595,21 @@ class VoiceCritic(nn.Module):
         the take and freed before the next row, then the rollout once -- holding all rows' graphs for one backward ran
         the 15 GB card out of memory on most critic steps (v14xl-vc1: 242 of its 251 skipped batches, 2026-10-30)."""
         from .model import unpatchify
+        self._paired = False
+        self._teach = False
+        self.last_kind = "voice"
+        if self.peek_distill(ci):  # (12-11 v18sd) a step-distillation call: no voice / word / agreement terms
+            self._dcalls += 1
+            self.last_kind = "distill"
+            self.last_agree = self.last_step = None
+            return self._distill(decoder, ci, weight, patch)
+        if self.step_distill > 0 and self.agree_w > 0 and not ci.get("edit") and self.group % 2 == 0:
+            self._dcalls += 1  # (counts every pairable call, so every Nth one distils)
+        if self.agree_w > 0 and not ci.get("edit"):
+            ci = self._pair(ci)
+            if self.step_teacher > 0 and self._paired:  # (12-10) every Nth paired call: same noise, copy B = the Ultra teacher
+                self._pcalls += 1
+                self._teach = self._pcalls % self.step_teacher == 0
         rw = getattr(self, "ref_weight", None)  # (11-24) the word critic follows the call's weight (see _grouped)
         self._wscale = float(weight) / rw if (weight is not None and rw) else 1.0
         # where the crops can go, copied to the CPU while the rollout is queued: no GPU wait per row below
@@ -395,6 +677,35 @@ class VoiceCritic(nn.Module):
             return (1 - c).detach(), c.detach()
         return 1 - c, c.detach()
 
+    def _pair(self, ci):
+        """(12-08 seed agreement) the first n_real // 2 rows, each twice in place ([0, 0, 1, 1, ...]), the rest filler as
+        critic_windows makes it. Same row count and shapes (the compiled rollout / decode are unchanged); rollout() draws
+        its own noise per row, so the two copies of a row get different starting noise."""
+        B = ci["x1"].shape[0]
+        if ci.get("pair_all") and self.group % 2 == 0:
+            # (12-08 Solver sweep, cfg.critic_pair_pool) the pool handed out half a call's worth of real rows: every one
+            # twice ([0, 0, 1, 1, ...]), no filler. The batch doubles to the usual call size (the compiled shapes are the
+            # ones a call has today) and the harvested rows 4..7 are no longer thrown away.
+            h = min(int(ci.get("n_real", B)), B)
+            if h == 0:
+                return ci
+            idx = torch.arange(h).repeat_interleave(2).to(ci["x1"].device)
+        else:
+            h = min(int(ci.get("n_real", B)), B) // 2
+            if h == 0 or self.group % 2:
+                return ci
+            idx = torch.cat([torch.arange(h).repeat_interleave(2), torch.zeros(B - 2 * h, dtype=torch.long)]).to(ci["x1"].device)
+        take = lambda a: a[idx] if torch.is_tensor(a) and a.dim() >= 1 and a.shape[0] == B else a  # noqa: E731
+        out = {}
+        for k, v in ci.items():
+            if k == "ref" and v is not None:
+                out[k] = tuple(take(r) for r in v)
+            else:
+                out[k] = take(v)
+        out["n_real"] = 2 * h
+        self._paired = True
+        return out
+
     def _crop(self, take, x1, i, s, L):
         """the take's crop of row i; on word-gap windows only its generated frames, the rest the real recording
         (gradient flows through the filled-in words only)"""
@@ -415,6 +726,15 @@ class VoiceCritic(nn.Module):
             g_ok, (k_ok, kl) = ok_g[i], ok_k[i]
             if len(g_ok) and len(k_ok):
                 draws[i] = (int(g_ok[torch.randint(len(g_ok), (1,))]), int(k_ok[torch.randint(len(k_ok), (1,))]), kl)
+        if self._paired:  # (12-08) both takes of a pair: the same crop of the take and of the prompt (same words; only the voice differs)
+            for i in list(draws):
+                if i % 2 == 1 and (i - 1) in draws:
+                    draws[i] = draws[i - 1]
+                elif i % 2 == 1:
+                    draws.pop(i)
+            for i in list(draws):
+                if i % 2 == 0 and (i + 1) not in draws:
+                    draws.pop(i)
         if not draws:
             return None
         rows = list(draws)
@@ -430,7 +750,8 @@ class VoiceCritic(nn.Module):
                     if self.sv2 is not None:
                         e2 = self.sv2(a_)
                         er2.update({i: e2[q] for q, i in enumerate(ch)})
-        cos, cos2, words, cst, tops = [], [], [], [], []
+        cos, cos2, words, cst, tops, ags, stp = [], [], [], [], [], [], []
+        tch = self._paired and self._teach  # (12-10) copy B (odd rows) is the no-gradient teacher: voice / word terms on A only, x2
         use_c = self.contrast_w > 0 and len(self.bank) >= 32
         for ch in chunks(rows):
             pc = padded(ch)
@@ -442,12 +763,26 @@ class VoiceCritic(nn.Module):
             c_g = (eh * torch.stack([er[i] for i in pc])).sum(-1)  # (G,)
             c_v = c_g
             if self.sv2 is not None:  # both verifiers, each against its own fingerprint of the prompt crop
-                c2 = (self.sv2(ah) * torch.stack([er2[i] for i in pc])).sum(-1)
+                e2h = self.sv2(ah)
+                c2 = (e2h * torch.stack([er2[i] for i in pc])).sum(-1)
                 c_v = self.sv_w * c_g + self.sv2_w * c2
                 cos2.append(c2[:len(ch)].detach())
             obj = None
             if seed is not None:
-                obj = (c_v * torch.cat([seed.expand(len(ch)), seed.new_zeros(G - len(ch))])).sum()
+                rw_ = torch.cat([seed.expand(len(ch)), seed.new_zeros(G - len(ch))])
+                if tch:  # A rows carry the pair's weight (same total as today), B rows (the teacher's take) none
+                    rw_ = rw_ * torch.tensor([2.0 if i % 2 == 0 else 0.0 for i in ch] + [0.0] * (G - len(ch)), device=rw_.device)
+                obj = (c_v * rw_).sum()
+            if self._paired and len(ch) >= 2:  # (12-08) take A against take B of the same row (chunks hold whole pairs: G even)
+                m_ = len(ch) // 2 * 2
+                eB = eh[1:m_:2].detach() if tch else eh[1:m_:2]  # (12-10 step teacher: B is the target, never pulled)
+                ag = (eh[0:m_:2] * eB).sum(-1)
+                (stp if tch else ags).append(ag.detach())
+                if self.sv2 is not None:  # (e2h from the voice term above)
+                    ag = self.sv_w * ag + self.sv2_w * (e2h[0:m_:2] * (e2h[1:m_:2].detach() if tch else e2h[1:m_:2])).sum(-1)
+                if seed is not None:  # weight x agree_w x (1 - mean over pairs): seed = -weight / n rows, pairs = n / 2
+                    a_obj = (2.0 * self.agree_w) * (ag * seed).sum()
+                    obj = a_obj if obj is None else obj + a_obj
             if use_c:  # the take must beat the nearest OTHER voice by m (padding rows weigh nothing)
                 l_c, wrong, margin = contrast_loss(eh, torch.stack([er[i] for i in pc]), self.bank.e, self.contrast_m, self.contrast_tau)
                 cst.append(torch.stack([l_c[:len(ch)].detach(), wrong[:len(ch)], margin[:len(ch)]], 1))
@@ -468,7 +803,10 @@ class VoiceCritic(nn.Module):
                 if seed is not None:  # weight * mean over the scored rows (padding / near-silent rows weigh nothing)
                     # (11-24 Solver) scaled with the call's weight like the voice terms (_wscale = weight / cfg.critic_weight:
                     # 1.0 exactly as v17 ran; the pooled critic's own weight moved only the voice part, and nc ran away)
-                    obj = obj + self.asr_weight * getattr(self, "_wscale", 1.0) * (kl * ok).sum() / len(rows)
+                    okw = ok.float()
+                    if tch:  # (12-10) words on A only, x2 (B is the teacher's take)
+                        okw = okw * torch.tensor([2.0 if i % 2 == 0 else 0.0 for i in ch] + [0.0] * (G - len(ch)), device=okw.device)
+                    obj = obj + self.asr_weight * getattr(self, "_wscale", 1.0) * (kl * okw).sum() / len(rows)
             if top is not None and self._edit_gen is None:  # (2026-11-30) top-band judge: the take's 44.1 kHz crop vs
                 # the real recording's SAME frames (training durations line the take up with x1, as the word critic uses)
                 with self._prec(), torch.no_grad():
@@ -491,10 +829,12 @@ class VoiceCritic(nn.Module):
             if obj is not None:
                 obj.backward()
                 c_g = c_g.detach()
-            cos.append(c_g[:len(ch)])
+            cos.append(c_g[:len(ch)][0::2] if tch else c_g[:len(ch)])  # (12-10 teach calls: the student's rows only)
         self.last_word = torch.cat(words).mean() if words else None
         self.last_top = torch.stack(tops).mean() if tops else None
         self.last_cos2 = torch.cat(cos2).mean() if cos2 else None
+        self.last_agree = torch.cat(ags).mean() if ags else None
+        self.last_step = torch.cat(stp).mean() if stp else None
         self.last_contrast = torch.nanmean(torch.cat(cst), 0) if cst else None  # (loss, weight on wrong prompts, margin)
         if self.contrast_w > 0:
             self.bank.push(torch.stack([er[i] for i in rows]))

@@ -7,6 +7,8 @@ Grey's model versions, newest first. Every model is downloadable: `python grey.p
   in one command; `clean_dataset.py` finds clips with the wrong text, the wrong speaker or too much noise.
 - 🎓 **`finetune.py` trains your own voices** the way Grey Studio does and saves a small model file. (The training command
   in the README before this one didn't work.)
+- 🎙️ **Voices trained with `finetune.py` sound closer to the real person** in `grey.py speak`: the extra push meant for quick
+  clones is off for them (voice match 0.59 → 0.74 on 3 voices; real recordings score about 0.82).
 - 🌍 **Teach Grey a new language** (`tools/add_language.py`): adds a language and its missing letters to a model; then
   train on speech in that language. It needs hours of speech to get good, not minutes.
 - 🇧🇷🇵🇹 Portuguese numbers, dates, times and money are read properly once a model is taught Portuguese (`pt-br`, `pt-pt`).

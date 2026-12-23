@@ -78,13 +78,15 @@ def cmd_speak(a):
         prompt = {"latents": clip["latents"].float(), "text": clip["text"], "lang": clip.get("lang") or "en"}
     if a.seed is not None:
         torch.manual_seed(a.seed)
-    kw = dict(lang=a.lang, steps=a.steps, guidance=a.guidance, temperature=a.temperature, prompt=prompt)
+    trained = clip is not None  # (a voice from finetune.py already is that voice: the pushes for quick clones overshoot it;
+    # voice match on 3 voices 0.59 -> 0.74 without them)
+    kw = dict(lang=a.lang, steps=a.steps, guidance=a.guidance or (2.0 if trained else 3.0), temperature=a.temperature, prompt=prompt)
     if getattr(s, "voice_lang", None) is not None and speaker:
         kw["lang_fix"] = "steer"  # (a voice speaking another language gets that language's accent)
     if a.speed is not None:
         kw["speed"] = a.speed
     if prompt is not None and not a.no_experimental:  # Experimental cloning: no guidance on the noisiest steps + anti-voice
-        kw.update(cfg_from=0.2, anti_voice=1.0)
+        kw.update(cfg_from=0.2, **({} if trained else {"anti_voice": 1.0}))
     w = s(a.text, speaker=speaker, **kw)[0]
     if prompt is not None and a.ref and not a.no_enhance and getattr(s.model, "vtv_in", None) is not None:
         # Enhance voice: the take through voice to voice once more, toward the recording (Seed-TTS EN voice match 0.65 -> 0.68)
@@ -209,7 +211,7 @@ def main():
     p = sub.add_parser("speak", parents=[common], help="text to speech")
     p.add_argument("text")
     p.add_argument("--ref-text", help="what the reference recording says (else transcribed automatically)")
-    p.add_argument("--guidance", type=float, default=3.0)
+    p.add_argument("--guidance", type=float, default=None, help="default 3 (2 for a voice trained with finetune.py)")
     p.add_argument("--temperature", type=float, default=0.85)
     p.add_argument("--speed", type=float, help="0 slow .. 1 fast")
     p.add_argument("--no-enhance", action="store_true", help="with --ref: skip Enhance voice (the second pass: about half the time)")
